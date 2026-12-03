@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="11mm" height="14mm" viewBox="0 0 110 140">
+  <!-- Wall-E Plant in a Boot - 11x14 mm, pure paths (KiCad silkscreen safe) -->
+  <!-- Sprout stem -->
+  <path fill="#000000" d="
+    M 55,62 C 54,48 55,36 59,24 L 64,26 C 60,37 59,48 60,62 Z
+  "/>
+  <!-- Left leaf -->
+  <path fill="#000000" d="
+    M 57,37 C 45,35 33,26 28,14 C 41,13 53,21 58,33 Z
+  "/>
+  <!-- Right leaf -->
+  <path fill="#000000" d="
+    M 60,30 C 66,18 78,10 92,12 C 86,24 75,32 62,34 Z
+  "/>
+  <!-- Boot silhouette (classic Wall-E work boot with dirt rim & lug sole) -->
+  <path fill="#000000" fill-rule="evenodd" d="
+    M 38,58 L 76,58 L 76,65 L 72,65 L 72,96
+    C 72,100 76,102 84,104 C 95,106 100,111 100,119 L 100,124
+    L 24,124 L 24,116 L 34,116 L 38,65 L 34,65 Z
+    M 45,67 L 42,107 L 64,107 L 64,67 Z
+  "/>
+  <!-- Boot chunky tread sole -->
+  <path fill="#000000" d="
+    M 24,127 L 100,127 L 100,134 L 91,134 L 91,131 L 83,131 L 83,134
+    L 74,134 L 74,131 L 66,131 L 66,134 L 56,134 L 56,131 L 47,131
+    L 47,134 L 38,134 L 38,131 L 31,131 L 31,134 L 24,134 Z
+  "/>
+</svg>

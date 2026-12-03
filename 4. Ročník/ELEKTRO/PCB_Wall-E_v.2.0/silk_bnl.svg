@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="12mm" height="12mm" viewBox="0 0 120 120">
+  <!-- Buy n Large (BnL) Silkscreen Logo - 12x12 mm, pure paths (KiCad safe) -->
+  <!-- Outer badge ring (even-odd) -->
+  <path fill="#000000" fill-rule="evenodd" d="
+    M 60,4 A 56,56 0 1,0 60,116 A 56,56 0 1,0 60,4 Z
+    M 60,13 A 47,47 0 1,1 60,107 A 47,47 0 1,1 60,13 Z
+  "/>
+  <!-- Letter B (left) -->
+  <path fill="#000000" fill-rule="evenodd" d="
+    M 23,36 L 42,36 C 49,36 53,40 53,46 C 53,51 50,54 46,56
+    C 51,58 55,62 55,68 C 55,76 49,81 41,81 L 23,81 Z
+    M 31,43 L 31,53 L 40,53 C 43,53 45,51 45,48 C 45,45 43,43 40,43 Z
+    M 31,60 L 31,74 L 41,74 C 45,74 47,71 47,67 C 47,63 45,60 41,60 Z
+  "/>
+  <!-- Letter n (center) -->
+  <path fill="#000000" d="
+    M 57,51 L 64,51 L 64,55 C 66,52 69,50 73,50 C 79,50 82,54 82,61 L 82,81 L 75,81 L 75,63
+    C 75,59 73,57 70,57 C 66,57 64,59 64,63 L 64,81 L 57,81 Z
+  "/>
+  <!-- Letter L (right) -->
+  <path fill="#000000" d="
+    M 86,36 L 94,36 L 94,73 L 104,73 L 104,81 L 86,81 Z
+  "/>
+</svg>
