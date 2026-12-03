@@ -30,6 +30,11 @@ OldVersions/
 *.lok
 *.ipj.lnk
 *.lck
+*-backups/
+*.kicad_prl
+temp.pdf
+*.aux
+*.log
 
 # System
 .DS_Store
