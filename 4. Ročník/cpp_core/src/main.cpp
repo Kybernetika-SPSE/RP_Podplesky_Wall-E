@@ -25,6 +25,7 @@
 
 #include "encoder.h"
 #include "motor.h"
+#include "pca9685.h"
 #include "pins.h"
 #include "web_debug.h"
 
@@ -924,13 +925,16 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     std::cout << "======================================================\n";
-    std::cout << "  WALL-E C++ Controller (SW PWM GPIO, Jetson Orin Nano)\n";
-    if (dry_run) std::cout << "  REŽIM: --dry-run (bez zápisu na GPIO)\n";
+    std::cout << "  WALL-E C++ Controller (PCB v2.0: PCA9685 + HW E-STOP)\n";
+    if (dry_run) std::cout << "  REŽIM: --dry-run (bez zápisu na I2C / GPIO)\n";
     std::cout << "======================================================\n";
 
-    // Piny podle 4. Ročník/ELEKTRO/PCB/PCB.kicad_sch (konektor J11)
-    Motor left_motor("LEFT", walle_pins::LEFT_LPWM_LINE, walle_pins::LEFT_RPWM_LINE);
-    Motor right_motor("RIGHT", walle_pins::RIGHT_LPWM_LINE, walle_pins::RIGHT_RPWM_LINE);
+    // Pinout podle 4. Ročník/ELEKTRO/PCB_Wall-E_v.2.0/PCB.kicad_sch (konektor J2)
+    Pca9685 pca(walle_pins::I2C_DEVICE, walle_pins::PCA9685_ADDR, walle_pins::ESTOP_OE_LINE);
+    pca.begin(walle_pins::PCA9685_PWM_FREQ_HZ, dry_run);
+
+    Motor left_motor("LEFT", pca, walle_pins::LEFT_LPWM_CH, walle_pins::LEFT_RPWM_CH);
+    Motor right_motor("RIGHT", pca, walle_pins::RIGHT_LPWM_CH, walle_pins::RIGHT_RPWM_CH);
     Encoder left_encoder("LEFT", walle_pins::LEFT_ENC_A_LINE, walle_pins::LEFT_ENC_B_LINE);
     Encoder right_encoder("RIGHT", walle_pins::RIGHT_ENC_A_LINE, walle_pins::RIGHT_ENC_B_LINE);
 
@@ -938,6 +942,7 @@ int main(int argc, char** argv) {
     right_motor.begin(dry_run);
     left_encoder.begin(dry_run);
     right_encoder.begin(dry_run);
+    pca.setOutputEnabled(true);
 
     std::atomic<bool> enc_reset_requested{false};
     WebDebugServer web_debug(
@@ -1005,10 +1010,14 @@ int main(int argc, char** argv) {
             }
             if (!controls_enabled) {
                 zero_motion();
+                left_motor.stop();
+                right_motor.stop();
+                pca.setOutputEnabled(false);  // HW OE = HIGH (okamžitý E-STOP)
                 ds_feedback.pulse(190, 150, 140);
-                std::cout << "--- E-STOP AKTIVOVÁN ---\n";
+                std::cout << "--- E-STOP AKTIVOVÁN (HW OE = HIGH) ---\n";
             } else {
-                std::cout << "--- OVLÁDÁNÍ AKTIVNÍ ---\n";
+                pca.setOutputEnabled(true);   // HW OE = LOW (povoleno)
+                std::cout << "--- OVLÁDÁNÍ AKTIVNÍ (HW OE = LOW) ---\n";
             }
         }
 
@@ -1265,6 +1274,7 @@ int main(int argc, char** argv) {
     web_debug.stop();
     left_motor.shutdown();
     right_motor.shutdown();
+    pca.shutdown();
     left_encoder.shutdown();
     right_encoder.shutdown();
     ds_feedback.resetOff();

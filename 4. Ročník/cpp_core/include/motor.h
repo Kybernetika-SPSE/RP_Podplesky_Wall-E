@@ -1,35 +1,30 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <string>
-#include <thread>
 
-#include "gpio_line.h"
+#include "pca9685.h"
 
 class Motor {
 public:
     static constexpr int PWM_MAX = 255;
     static constexpr int DEADBAND = 15;
-    static constexpr int SW_PWM_FREQ_HZ = 250;                  // 250 Hz (4000 us period)
-    static constexpr int SW_PWM_PERIOD_US = 1000000 / SW_PWM_FREQ_HZ;
 
 private:
     std::string label;
-    std::string lineNameL;
-    std::string lineNameR;
+    Pca9685& pca;
+    std::uint8_t chL;
+    std::uint8_t chR;
     bool dryRun = false;
 
-    GpioOutputLine gpioL;
-    GpioOutputLine gpioR;
-
     std::atomic<int> currentSpeed{0};  // -255..+255
-    std::atomic<bool> running{false};
-    std::thread pwmThread;
+    int lastWrittenSpeed = 9999;
 
-    void pwmLoop();
+    void applySpeed(int speed);
 
 public:
-    Motor(std::string motor_label, std::string lpwm_line, std::string rpwm_line);
+    Motor(std::string motor_label, Pca9685& pwm_driver, std::uint8_t lpwm_ch, std::uint8_t rpwm_ch);
     ~Motor();
 
     Motor(const Motor&) = delete;

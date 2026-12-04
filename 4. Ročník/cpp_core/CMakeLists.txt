@@ -13,6 +13,7 @@ include_directories(include ${HIDAPI_INCLUDE_DIRS})
 add_executable(walle_controller
     src/main.cpp
     src/gpio_line.cpp
+    src/pca9685.cpp
     src/motor.cpp
     src/encoder.cpp
     src/web_debug.cpp
