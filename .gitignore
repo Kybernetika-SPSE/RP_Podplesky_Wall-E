@@ -13,7 +13,7 @@ Makefile
 __pycache__/
 *.pyc
 
-# 3D CAD Modely (STEP, STL, Inventor)
+# 3D CAD Modely (STEP, STL, Inventor, Fusion 360, SolidCraft)
 *.step
 *.STEP
 *.stp
@@ -23,7 +23,10 @@ __pycache__/
 *.ipt
 *.iam
 *.dwg
+*.f3d
+*.sc
 *.bak
+4. Ročník/Modely/STEP/Tomik103/
 
 # Autodesk Inventor & KiCad temp
 OldVersions/
