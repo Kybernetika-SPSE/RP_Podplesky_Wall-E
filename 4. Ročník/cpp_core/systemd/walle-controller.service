@@ -8,12 +8,12 @@ Type=notify
 # UPRAV uživatele a cesty podle umístění repozitáře na tvém Jetsonu:
 User=tomas
 SupplementaryGroups=gpio i2c input dialout
-WorkingDirectory="/home/tomas/RP_Podplesky_Wall-E/4. Ročník/cpp_core/build"
-ExecStart="/home/tomas/RP_Podplesky_Wall-E/4. Ročník/cpp_core/build/walle_controller"
+WorkingDirectory="/home/tomas/Desktop/Wall-e/4. Ročník/cpp_core/build"
+ExecStart="/home/tomas/Desktop/Wall-e/4. Ročník/cpp_core/build/walle_controller"
 
 # Fail-safe pojistka: spustí se VŽDY po ukončení (včetně SIGKILL / OOM / Watchdog timeoutu)
 # a okamžitě zamkne PAC.06 (OE = HIGH) + vynuluje všechny kanály PCA9685.
-ExecStopPost=-"/home/tomas/RP_Podplesky_Wall-E/4. Ročník/cpp_core/build/walle_estop_safe"
+ExecStopPost=-"/home/tomas/Desktop/Wall-e/4. Ročník/cpp_core/build/walle_estop_safe"
 
 # Procesní watchdog: walle_controller posílá WATCHDOG=1 každých 500 ms.
 # Pokud hlavní smyčka zamrzne na >2 s, systemd proces zabije a spustí ExecStopPost.

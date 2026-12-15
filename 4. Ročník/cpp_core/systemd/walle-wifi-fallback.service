@@ -1,0 +1,14 @@
+[Unit]
+Description=WALL-E 10s Wi-Fi Client -> Local AP Hotspot Fallback (10.42.0.1)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+Environment=AP_CON_NAME=walle-ap
+Environment=WAIT_SECONDS=10
+ExecStart=/usr/local/bin/walle-wifi-fallback.sh
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target
