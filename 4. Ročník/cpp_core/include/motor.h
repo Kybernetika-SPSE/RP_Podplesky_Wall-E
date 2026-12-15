@@ -19,6 +19,7 @@ private:
     bool dryRun = false;
 
     std::atomic<int> currentSpeed{0};  // -255..+255
+    std::atomic<int> deadband{DEADBAND};
     int lastWrittenSpeed = 9999;
 
     void applySpeed(int speed);
@@ -32,6 +33,8 @@ public:
 
     bool begin(bool dry_run = false);
     void setSpeed(int speed);  // -255 to 255
+    void setDeadband(int db);
+    int getDeadband() const { return deadband.load(); }
     int getSpeed() const { return currentSpeed.load(); }
     void stop();
     void shutdown();

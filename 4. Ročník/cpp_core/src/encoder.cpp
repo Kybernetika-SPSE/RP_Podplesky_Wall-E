@@ -20,6 +20,7 @@ bool Encoder::begin(bool dry_run) {
     count.store(0);
 
     if (dry_run) {
+        ready.store(true);
         std::cout << "[ENCODER " << label << "] DRY-RUN režim (A=" << lineNameA
                   << ", B=" << lineNameB << ").\n";
         return true;
@@ -35,6 +36,7 @@ bool Encoder::begin(bool dry_run) {
         return false;
     }
 
+    ready.store(true);
     running.store(true);
     isrThread = std::thread(&Encoder::interruptRoutine, this);
     std::cout << "[ENCODER " << label << "] Aktivní (A=" << lineNameA
@@ -43,6 +45,7 @@ bool Encoder::begin(bool dry_run) {
 }
 
 void Encoder::shutdown() {
+    ready.store(false);
     running.store(false);
     if (isrThread.joinable()) {
         isrThread.join();
@@ -85,4 +88,8 @@ long long Encoder::getCount() const {
 
 void Encoder::clearCount() {
     count.store(0);
+}
+
+void Encoder::addSimulatedTicks(long long delta) {
+    if (delta != 0) count.fetch_add(delta);
 }

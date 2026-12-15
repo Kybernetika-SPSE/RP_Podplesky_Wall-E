@@ -17,6 +17,7 @@ private:
 
     std::atomic<long long> count{0};
     std::atomic<bool> running{false};
+    std::atomic<bool> ready{false};
     std::thread isrThread;
 
     void interruptRoutine();
@@ -30,6 +31,8 @@ public:
 
     bool begin(bool dry_run = false);
     void shutdown();
+    bool isReady() const { return ready.load(); }
     long long getCount() const;
     void clearCount();
+    void addSimulatedTicks(long long delta);
 };

@@ -1,8 +1,12 @@
 #include "web_debug.h"
+#include "web_dashboard_html.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 
 #include <arpa/inet.h>
@@ -13,181 +17,7 @@
 
 namespace {
 
-constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
-<html lang="cs">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>WALL-E Live Debug</title>
-<style>
-  :root {
-    --bg: #0f141b; --card: #18202c; --border: #2a3648;
-    --text: #ecf2f8; --muted: #8ea0b8;
-    --green: #22c55e; --red: #ef4444; --amber: #f59e0b;
-    --purple: #a78bfa; --blue: #38bdf8;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 12px; max-width: 820px; margin: 0 auto; }
-  .hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
-  h1 { font-size: 1.15rem; color: var(--amber); letter-spacing: 0.5px; }
-  .badges { display: flex; gap: 6px; flex-wrap: wrap; }
-  .badge { padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 0.8rem; background: #232e3f; color: var(--muted); }
-  .b-ok { background: #14532d; color: var(--green); }
-  .b-warn { background: #78350f; color: var(--amber); }
-  .b-err { background: #450a0a; color: var(--red); }
-  .b-cruise { background: #2e1065; color: var(--purple); }
-  .b-blue { background: #0c4a6e; color: var(--blue); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
-  .card h2 { font-size: 0.85rem; color: var(--blue); text-transform: uppercase; margin-bottom: 8px; letter-spacing: 0.4px; }
-  .bar-wrap { position: relative; height: 24px; background: #0c1016; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; margin: 6px 0; }
-  .bar-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--muted); }
-  .bar-fill { position: absolute; top: 2px; bottom: 2px; transition: width 40ms linear, left 40ms linear; }
-  .bar-lbl { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-family: monospace; font-size: 0.82rem; font-weight: 700; }
-  .kv { display: flex; justify-content: space-between; font-family: monospace; font-size: 0.88rem; padding: 3px 0; border-bottom: 1px solid #202a38; }
-  .kv:last-child { border-bottom: none; }
-  .k { color: var(--muted); }
-  .actions { display: flex; gap: 8px; margin-top: 12px; }
-  button { flex: 1; padding: 12px; border: none; border-radius: 8px; font-weight: 700; font-size: 0.95rem; cursor: pointer; }
-  .btn-estop { background: #991b1b; color: #fff; }
-  .btn-estop:active { background: var(--red); }
-  .btn-reset { background: #243042; color: var(--text); }
-  .btn-reset:active { background: #334155; }
-</style>
-</head>
-<body>
-  <div class="hdr">
-    <h1>WALL-E LIVE DEBUG</h1>
-    <div class="badges">
-      <span id="b-conn" class="badge">PŘIPOJUJI...</span>
-      <span id="b-mode" class="badge">NONE</span>
-      <span id="b-estop" class="badge b-ok">AKTIVNÍ</span>
-      <span id="b-cruise" class="badge">TEMPOMAT OFF</span>
-      <span id="b-batt" class="badge">BAT —</span>
-    </div>
-  </div>
-
-  <div class="grid">
-    <div class="card">
-      <h2>Motory (PCA9685 HW PWM 1 kHz)</h2>
-      <div class="kv"><span class="k">Levý pás (CH0 / CH1)</span><span id="v-lpwm">0 PWM</span></div>
-      <div class="bar-wrap"><div class="bar-mid"></div><div id="bar-l" class="bar-fill"></div><div id="lbl-l" class="bar-lbl">0 %</div></div>
-      <div class="kv"><span class="k">Pravý pás (CH2 / CH3)</span><span id="v-rpwm">0 PWM</span></div>
-      <div class="bar-wrap"><div class="bar-mid"></div><div id="bar-r" class="bar-fill"></div><div id="lbl-r" class="bar-lbl">0 %</div></div>
-    </div>
-
-    <div class="card">
-      <h2>Enkodéry &amp; Baterie (INA219 0x41)</h2>
-      <div class="kv"><span class="k">Levý (Pin 23 / 29)</span><span id="v-encl">0</span></div>
-      <div class="kv"><span class="k">Pravý (Pin 13 / 15)</span><span id="v-encr">0</span></div>
-      <div class="kv"><span class="k">3S LiPo napětí</span><span id="v-batt">—</span></div>
-      <div class="kv"><span class="k">Tempomat cíl</span><span id="v-cruise">0 PWM</span></div>
-      <div class="kv"><span class="k">Režim HW</span><span id="v-dry">—</span></div>
-    </div>
-
-    <div class="card">
-      <h2>DualSense vstupy</h2>
-      <div class="kv"><span class="k">R2 (vpřed) / L2 (vzad)</span><span id="v-trig">0.00 / 0.00</span></div>
-      <div class="kv"><span class="k">Levá páčka (X / Y)</span><span id="v-ls">0.00 / 0.00</span></div>
-      <div class="kv"><span class="k">Pravá páčka (X / Y)</span><span id="v-rs">0.00 / 0.00</span></div>
-      <div class="kv"><span class="k">D-Pad / R1</span><span id="v-btns">—</span></div>
-    </div>
-
-    <div class="card">
-      <h2>Superstrike vstupy</h2>
-      <div class="kv"><span class="k">Levý raw ADC</span><span id="v-ssl">0</span></div>
-      <div class="kv"><span class="k">Pravý raw ADC</span><span id="v-ssr">0</span></div>
-      <div class="kv"><span class="k">Směr</span><span id="v-ssdir">+1</span></div>
-    </div>
-  </div>
-
-  <div class="actions">
-    <button class="btn-estop" onclick="post('/api/estop')">PŘEPNOUT E-STOP</button>
-    <button class="btn-reset" onclick="post('/api/enc_reset')">VYNULOVAT ENKODÉRY</button>
-  </div>
-
-<script>
-function setBar(barId, lblId, pwm) {
-  const pct = (pwm / 255) * 100;
-  const el = document.getElementById(barId);
-  const w = Math.min(50, Math.abs(pct) / 2);
-  if (pwm >= 0) {
-    el.style.left = '50%'; el.style.width = w + '%'; el.style.background = '#22c55e';
-  } else {
-    el.style.left = (50 - w) + '%'; el.style.width = w + '%'; el.style.background = '#ef4444';
-  }
-  document.getElementById(lblId).textContent = (pct >= 0 ? '+' : '') + pct.toFixed(1) + ' % (' + pwm + ')';
-}
-async function post(url) { try { await fetch(url, {method:'POST'}); } catch(e) {} }
-async function poll() {
-  try {
-    const r = await fetch('/api/state', {cache: 'no-store'});
-    const s = await r.json();
-    const bc = document.getElementById('b-conn');
-    bc.textContent = 'ONLINE'; bc.className = 'badge b-ok';
-    const bm = document.getElementById('b-mode');
-    bm.textContent = s.mode; bm.className = 'badge ' + (s.mode === 'NONE' ? '' : 'b-blue');
-    const be = document.getElementById('b-estop');
-    if (!s.controls_enabled) {
-      be.textContent = 'E-STOP';
-      be.className = 'badge b-err';
-    } else if (s.watchdog_tripped) {
-      be.textContent = 'WATCHDOG STOP';
-      be.className = 'badge b-warn';
-    } else {
-      be.textContent = 'AKTIVNÍ';
-      be.className = 'badge b-ok';
-    }
-    const bcr = document.getElementById('b-cruise');
-    bcr.textContent = s.cruise_active ? ('TEMPOMAT ' + s.cruise_speed.toFixed(0) + ' PWM') : 'TEMPOMAT OFF';
-    bcr.className = 'badge ' + (s.cruise_active ? 'b-cruise' : '');
-
-    document.getElementById('v-lpwm').textContent = s.left_pwm + ' PWM';
-    document.getElementById('v-rpwm').textContent = s.right_pwm + ' PWM';
-    setBar('bar-l', 'lbl-l', s.left_pwm);
-    setBar('bar-r', 'lbl-r', s.right_pwm);
-
-    document.getElementById('v-encl').textContent = s.enc_left;
-    document.getElementById('v-encr').textContent = s.enc_right;
-    const bb = document.getElementById('b-batt');
-    if (s.battery_ok) {
-      const vtxt = s.battery_voltage.toFixed(2) + ' V (' + s.battery_percent + ' %)';
-      document.getElementById('v-batt').textContent = vtxt;
-      bb.textContent = 'BAT ' + s.battery_voltage.toFixed(2) + ' V';
-      if (s.battery_voltage <= 9.90) bb.className = 'badge b-err';
-      else if (s.battery_voltage <= 10.50) bb.className = 'badge b-warn';
-      else bb.className = 'badge b-ok';
-    } else {
-      document.getElementById('v-batt').textContent = 'NEPŘIPOJENO';
-      bb.textContent = 'BAT N/A';
-      bb.className = 'badge';
-    }
-    document.getElementById('v-cruise').textContent = s.cruise_active ? (s.cruise_speed.toFixed(1) + ' PWM (' + (s.cruise_speed/2.55).toFixed(0) + '%)') : 'OFF';
-    document.getElementById('v-dry').textContent = s.dry_run ? 'DRY-RUN' : 'LIVE PCA9685 + GPIO';
-
-    document.getElementById('v-trig').textContent = s.r2.toFixed(2) + ' / ' + s.l2.toFixed(2);
-    document.getElementById('v-ls').textContent = s.lx.toFixed(2) + ' / ' + s.ly.toFixed(2);
-    document.getElementById('v-rs').textContent = s.rx.toFixed(2) + ' / ' + s.ry.toFixed(2);
-    let b = [];
-    if (s.dpad_up) b.push('▲'); if (s.dpad_down) b.push('▼');
-    if (s.dpad_left) b.push('◀'); if (s.dpad_right) b.push('▶');
-    if (s.r1) b.push('R1');
-    document.getElementById('v-btns').textContent = b.length ? b.join(' ') : '—';
-
-    document.getElementById('v-ssl').textContent = s.ss_left_raw;
-    document.getElementById('v-ssr').textContent = s.ss_right_raw;
-    document.getElementById('v-ssdir').textContent = s.ss_dir >= 0 ? 'VPŘED (+1)' : 'VZAD (-1)';
-  } catch(e) {
-    const bc = document.getElementById('b-conn');
-    bc.textContent = 'OFFLINE'; bc.className = 'badge b-err';
-  }
-}
-setInterval(poll, 50);
-poll();
-</script>
-</body>
-</html>
-)HTML";
+constexpr std::size_t MAX_LOG_ENTRIES = 35;
 
 void sendAll(int fd, const std::string& data) {
     std::size_t sent = 0;
@@ -198,14 +28,66 @@ void sendAll(int fd, const std::string& data) {
     }
 }
 
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c >= 0x20) out.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    return out;
+}
+
+std::map<std::string, std::string> parseQueryParams(const std::string& qs) {
+    std::map<std::string, std::string> params;
+    std::size_t pos = 0;
+    while (pos < qs.size()) {
+        std::size_t amp = qs.find('&', pos);
+        if (amp == std::string::npos) amp = qs.size();
+        const std::string pair = qs.substr(pos, amp - pos);
+        const std::size_t eq = pair.find('=');
+        if (eq != std::string::npos) {
+            params[pair.substr(0, eq)] = pair.substr(eq + 1);
+        }
+        pos = amp + 1;
+    }
+    return params;
+}
+
+bool parseFloatParam(const std::map<std::string, std::string>& m, const std::string& key, float& out) {
+    const auto it = m.find(key);
+    if (it == m.end() || it->second.empty()) return false;
+    char* end = nullptr;
+    const float v = std::strtof(it->second.c_str(), &end);
+    if (end == it->second.c_str()) return false;
+    out = v;
+    return true;
+}
+
+bool parseIntParam(const std::map<std::string, std::string>& m, const std::string& key, int& out) {
+    const auto it = m.find(key);
+    if (it == m.end() || it->second.empty()) return false;
+    char* end = nullptr;
+    const long v = std::strtol(it->second.c_str(), &end, 10);
+    if (end == it->second.c_str()) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
 }  // namespace
 
-WebDebugServer::WebDebugServer(int listen_port,
-                               std::function<void()> estop_cb,
-                               std::function<void()> enc_reset_cb)
+WebDebugServer::WebDebugServer(int listen_port, WebDebugCallbacks cbs)
     : port(listen_port),
-      on_estop_toggle(std::move(estop_cb)),
-      on_enc_reset(std::move(enc_reset_cb)) {}
+      start_time(std::chrono::steady_clock::now()),
+      callbacks(std::move(cbs)) {}
 
 WebDebugServer::~WebDebugServer() {
     stop();
@@ -226,7 +108,7 @@ bool WebDebugServer::start() {
     addr.sin_port = htons(static_cast<std::uint16_t>(port));
 
     if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
-        ::listen(listen_fd, 8) < 0) {
+        ::listen(listen_fd, 16) < 0) {
         std::cerr << "[WEB] Nelze spustit debug server na portu " << port << ".\n";
         ::close(listen_fd);
         listen_fd = -1;
@@ -235,7 +117,7 @@ bool WebDebugServer::start() {
 
     running.store(true);
     server_thread = std::thread(&WebDebugServer::serverLoop, this);
-    std::cout << "[WEB] Live debug dashboard běží na portu " << port << " (0.0.0.0:" << port << ").\n";
+    std::cout << "[WEB] Mission Control dashboard běží na portu " << port << " (0.0.0.0:" << port << ").\n";
     return true;
 }
 
@@ -255,28 +137,71 @@ void WebDebugServer::updateTelemetry(const TelemetrySnapshot& next) {
     snapshot = next;
 }
 
+void WebDebugServer::pushLog(const std::string& level, const std::string& message) {
+    const double ts_s = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - start_time)
+                            .count();
+    std::lock_guard<std::mutex> lock(state_mutex);
+    logs.push_back(LogEntry{next_log_seq++, ts_s, level, message});
+    while (logs.size() > MAX_LOG_ENTRIES) {
+        logs.pop_front();
+    }
+}
+
 std::string WebDebugServer::buildJson() const {
     TelemetrySnapshot s;
+    std::deque<LogEntry> logs_copy;
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         s = snapshot;
+        logs_copy = logs;
     }
+
     std::ostringstream os;
     os << std::fixed << std::setprecision(2);
     os << "{"
-       << "\"mode\":\"" << s.mode << "\","
+       << "\"mode\":\"" << jsonEscape(s.mode) << "\","
        << "\"dry_run\":" << (s.dry_run ? "true" : "false") << ","
        << "\"controls_enabled\":" << (s.controls_enabled ? "true" : "false") << ","
        << "\"watchdog_tripped\":" << (s.watchdog_tripped ? "true" : "false") << ","
+       << "\"watchdog_reason\":\"" << jsonEscape(s.watchdog_reason) << "\","
        << "\"cruise_active\":" << (s.cruise_active ? "true" : "false") << ","
        << "\"cruise_speed\":" << s.cruise_speed << ","
        << "\"left_pwm\":" << s.left_pwm << ","
        << "\"right_pwm\":" << s.right_pwm << ","
        << "\"enc_left\":" << s.enc_left << ","
        << "\"enc_right\":" << s.enc_right << ","
+       << "\"left_rpm\":" << s.left_rpm << ","
+       << "\"right_rpm\":" << s.right_rpm << ","
+       << "\"left_speed_cms\":" << s.left_speed_cms << ","
+       << "\"right_speed_cms\":" << s.right_speed_cms << ","
+       << "\"dist_left_m\":" << s.dist_left_m << ","
+       << "\"dist_right_m\":" << s.dist_right_m << ","
        << "\"battery_ok\":" << (s.battery_ok ? "true" : "false") << ","
        << "\"battery_voltage\":" << s.battery_voltage << ","
        << "\"battery_percent\":" << s.battery_percent << ","
+       << "\"hw_pca_ok\":" << (s.hw_pca_ok ? "true" : "false") << ","
+       << "\"hw_oe_ok\":" << (s.hw_oe_ok ? "true" : "false") << ","
+       << "\"hw_ina_ok\":" << (s.hw_ina_ok ? "true" : "false") << ","
+       << "\"hw_enc_l_ok\":" << (s.hw_enc_l_ok ? "true" : "false") << ","
+       << "\"hw_enc_r_ok\":" << (s.hw_enc_r_ok ? "true" : "false") << ","
+       << "\"loop_hz\":" << s.loop_hz << ","
+       << "\"uptime_s\":" << s.uptime_s << ","
+       << "\"cpu_temp_ok\":" << (s.cpu_temp_ok ? "true" : "false") << ","
+       << "\"cpu_temp_c\":" << s.cpu_temp_c << ","
+       << "\"gpu_temp_ok\":" << (s.gpu_temp_ok ? "true" : "false") << ","
+       << "\"gpu_temp_c\":" << s.gpu_temp_c << ","
+       << "\"cpu_load_pct\":" << s.cpu_load_pct << ","
+       << "\"ram_used_mb\":" << s.ram_used_mb << ","
+       << "\"ram_total_mb\":" << s.ram_total_mb << ","
+       << "\"ram_pct\":" << s.ram_pct << ","
+       << "\"wifi_ok\":" << (s.wifi_ok ? "true" : "false") << ","
+       << "\"wifi_dbm\":" << s.wifi_dbm << ","
+       << "\"speed_limit_pct\":" << s.speed_limit_pct << ","
+       << "\"motor_accel\":" << s.motor_accel << ","
+       << "\"motor_deadband\":" << s.motor_deadband << ","
+       << "\"web_control_enabled\":" << (s.web_control_enabled ? "true" : "false") << ","
+       << "\"jog_active\":" << (s.jog_active ? "true" : "false") << ","
        << "\"lx\":" << s.lx << ","
        << "\"ly\":" << s.ly << ","
        << "\"rx\":" << s.rx << ","
@@ -290,8 +215,18 @@ std::string WebDebugServer::buildJson() const {
        << "\"r1\":" << (s.r1 ? "true" : "false") << ","
        << "\"ss_left_raw\":" << s.ss_left_raw << ","
        << "\"ss_right_raw\":" << s.ss_right_raw << ","
-       << "\"ss_dir\":" << s.ss_dir
-       << "}";
+       << "\"ss_dir\":" << s.ss_dir << ","
+       << "\"logs\":[";
+
+    for (std::size_t i = 0; i < logs_copy.size(); ++i) {
+        if (i > 0) os << ",";
+        const auto& e = logs_copy[i];
+        os << "{\"seq\":" << e.seq
+           << ",\"t\":" << e.ts_s
+           << ",\"lvl\":\"" << jsonEscape(e.level) << "\""
+           << ",\"msg\":\"" << jsonEscape(e.text) << "\"}";
+    }
+    os << "]}";
     return os.str();
 }
 
@@ -316,14 +251,44 @@ void WebDebugServer::handleClient(int client_fd) {
     struct timeval tv {0, 300000};  // 300 ms read timeout
     ::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    char buf[1024]{};
-    const ssize_t n = ::recv(client_fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) return;
+    std::string req;
+    req.reserve(2048);
+    char buf[1024];
+    std::size_t header_end = std::string::npos;
+    while (req.size() < 4096) {
+        const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<std::size_t>(n));
+        header_end = req.find("\r\n\r\n");
+        if (header_end != std::string::npos) break;
+    }
+    if (req.empty()) return;
 
-    std::string req(buf, static_cast<std::size_t>(n));
-    std::string method, path;
-    std::istringstream iss(req);
-    iss >> method >> path;
+    std::string method, raw_target;
+    {
+        std::istringstream iss(req);
+        iss >> method >> raw_target;
+    }
+
+    std::string path = raw_target;
+    std::string query;
+    const std::size_t qpos = raw_target.find('?');
+    if (qpos != std::string::npos) {
+        path = raw_target.substr(0, qpos);
+        query = raw_target.substr(qpos + 1);
+    }
+
+    std::string post_body;
+    if (header_end != std::string::npos) {
+        post_body = req.substr(header_end + 4);
+    }
+    auto params = parseQueryParams(query);
+    if (!post_body.empty()) {
+        const auto body_params = parseQueryParams(post_body);
+        for (const auto& kv : body_params) {
+            params[kv.first] = kv.second;
+        }
+    }
 
     std::string status = "200 OK";
     std::string content_type = "text/plain; charset=utf-8";
@@ -331,16 +296,44 @@ void WebDebugServer::handleClient(int client_fd) {
 
     if (method == "GET" && (path == "/" || path == "/index.html")) {
         content_type = "text/html; charset=utf-8";
-        body = kDashboardHtml;
+        body = walle_web::kDashboardHtml;
     } else if (method == "GET" && path == "/api/state") {
         content_type = "application/json";
         body = buildJson();
     } else if (method == "POST" && path == "/api/estop") {
-        if (on_estop_toggle) on_estop_toggle();
+        if (callbacks.on_estop_toggle) callbacks.on_estop_toggle();
         content_type = "application/json";
         body = "{\"ok\":true}";
     } else if (method == "POST" && path == "/api/enc_reset") {
-        if (on_enc_reset) on_enc_reset();
+        if (callbacks.on_enc_reset) callbacks.on_enc_reset();
+        content_type = "application/json";
+        body = "{\"ok\":true}";
+    } else if (method == "POST" && path == "/api/tuning") {
+        int lim = -1, db = -1;
+        float acc = -1.0f;
+        parseIntParam(params, "speed_limit", lim);
+        parseFloatParam(params, "accel", acc);
+        parseIntParam(params, "deadband", db);
+        if (callbacks.on_tuning) callbacks.on_tuning(lim, acc, db);
+        content_type = "application/json";
+        body = "{\"ok\":true}";
+    } else if (method == "POST" && path == "/api/web_mode") {
+        int en = 0;
+        parseIntParam(params, "enabled", en);
+        if (callbacks.on_web_mode) callbacks.on_web_mode(en != 0);
+        content_type = "application/json";
+        body = "{\"ok\":true}";
+    } else if (method == "POST" && path == "/api/web_drive") {
+        float l = 0.0f, r = 0.0f;
+        parseFloatParam(params, "l", l);
+        parseFloatParam(params, "r", r);
+        const auto it_mode = params.find("mode");
+        const bool is_jog = (it_mode != params.end() && it_mode->second == "jog");
+        if (callbacks.on_web_drive) {
+            callbacks.on_web_drive(std::clamp(l, -1.0f, 1.0f),
+                                   std::clamp(r, -1.0f, 1.0f),
+                                   is_jog);
+        }
         content_type = "application/json";
         body = "{\"ok\":true}";
     } else {

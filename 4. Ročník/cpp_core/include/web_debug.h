@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -11,18 +13,56 @@ struct TelemetrySnapshot {
     bool dry_run = false;
     bool controls_enabled = true;
     bool watchdog_tripped = false;
+    std::string watchdog_reason;
     bool cruise_active = false;
     float cruise_speed = 0.0f;
 
+    // Pohon a enkodéry
     int left_pwm = 0;
     int right_pwm = 0;
     long long enc_left = 0;
     long long enc_right = 0;
+    float left_rpm = 0.0f;
+    float right_rpm = 0.0f;
+    float left_speed_cms = 0.0f;
+    float right_speed_cms = 0.0f;
+    float dist_left_m = 0.0f;
+    float dist_right_m = 0.0f;
 
+    // Baterie (INA219 @ 0x41)
     bool battery_ok = false;
     float battery_voltage = 0.0f;
     int battery_percent = 0;
 
+    // Health check HW bloků + smyčka
+    bool hw_pca_ok = false;
+    bool hw_oe_ok = false;
+    bool hw_ina_ok = false;
+    bool hw_enc_l_ok = false;
+    bool hw_enc_r_ok = false;
+    float loop_hz = 0.0f;
+    double uptime_s = 0.0;
+
+    // Metriky Jetson / Linux
+    bool cpu_temp_ok = false;
+    float cpu_temp_c = 0.0f;
+    bool gpu_temp_ok = false;
+    float gpu_temp_c = 0.0f;
+    float cpu_load_pct = 0.0f;
+    int ram_used_mb = 0;
+    int ram_total_mb = 0;
+    float ram_pct = 0.0f;
+    bool wifi_ok = false;
+    int wifi_dbm = 0;
+
+    // Live tuning & Web control stav
+    int speed_limit_pct = 100;
+    float motor_accel = 510.0f;
+    int motor_deadband = 15;
+    bool web_control_enabled = false;
+    bool jog_active = false;
+
+    // DualSense vstupy
     float lx = 0.0f;
     float ly = 0.0f;
     float rx = 0.0f;
@@ -35,32 +75,48 @@ struct TelemetrySnapshot {
     bool dpad_right = false;
     bool r1 = false;
 
+    // Superstrike vstupy
     int ss_left_raw = 0;
     int ss_right_raw = 0;
     int ss_dir = 1;
 };
 
+struct WebDebugCallbacks {
+    std::function<void()> on_estop_toggle;
+    std::function<void()> on_enc_reset;
+    std::function<void(int speed_limit_pct, float accel, int deadband)> on_tuning;
+    std::function<void(bool enabled)> on_web_mode;
+    std::function<void(float left, float right, bool is_jog)> on_web_drive;
+};
+
 class WebDebugServer {
 private:
+    struct LogEntry {
+        std::uint64_t seq = 0;
+        double ts_s = 0.0;
+        std::string level;
+        std::string text;
+    };
+
     int port = 8080;
     int listen_fd = -1;
     std::atomic<bool> running{false};
     std::thread server_thread;
+    std::chrono::steady_clock::time_point start_time;
 
     mutable std::mutex state_mutex;
     TelemetrySnapshot snapshot;
+    std::deque<LogEntry> logs;
+    std::uint64_t next_log_seq = 1;
 
-    std::function<void()> on_estop_toggle;
-    std::function<void()> on_enc_reset;
+    WebDebugCallbacks callbacks;
 
     void serverLoop();
     void handleClient(int client_fd);
     std::string buildJson() const;
 
 public:
-    WebDebugServer(int listen_port,
-                   std::function<void()> estop_cb,
-                   std::function<void()> enc_reset_cb);
+    WebDebugServer(int listen_port, WebDebugCallbacks cbs);
     ~WebDebugServer();
 
     WebDebugServer(const WebDebugServer&) = delete;
@@ -69,4 +125,5 @@ public:
     bool start();
     void stop();
     void updateTelemetry(const TelemetrySnapshot& next);
+    void pushLog(const std::string& level, const std::string& message);
 };

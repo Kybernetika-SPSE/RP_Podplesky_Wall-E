@@ -47,6 +47,11 @@ inline constexpr std::uint8_t INA219_ADDR = 0x41;
 inline constexpr float LIPO_3S_WARN_V = 10.50f;  // 3.50 V / článek
 inline constexpr float LIPO_3S_CRIT_V = 9.90f;   // 3.30 V / článek (okamžitě nabít)
 
+// Mechanika pohonu pro výpočet RPM a ujeté dráhy (Pololu 37D / JGB37 100:1, 64 CPR enkodér):
+// Při čtení obou hran kanálu A = 32 tiků/ot. motoru × 100:1 = 3200 tiků na 1 otáčku výstupní hřídele.
+inline constexpr float ENCODER_COUNTS_PER_OUT_REV = 3200.0f;
+inline constexpr float TRACK_WHEEL_DIAMETER_M = 0.064f;  // Průměr hnacího kola pásu v metrech (upravit dle měření)
+
 // HW + SW E-STOP (Active LOW na PCA9685 OE: 0 = povoleno, 1 = zastaveno)
 inline constexpr const char* ESTOP_OE_LINE = "PAC.06";  // J2 Pin 5 / Jetson Pin 7
 

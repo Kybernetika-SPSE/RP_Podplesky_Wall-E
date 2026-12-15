@@ -24,6 +24,7 @@ public:
     void setOutputEnabled(bool enabled);
     bool isOutputEnabled() const { return outputEnabled; }
     bool isReady() const { return ready; }
+    bool isOeGpioOk() const { return dryRun || oeGpio.isOpen(); }
 
     void shutdown();
 

@@ -33,6 +33,7 @@
 #include "motor.h"
 #include "pca9685.h"
 #include "pins.h"
+#include "sys_metrics.h"
 #include "web_debug.h"
 
 namespace fs = std::filesystem;
@@ -63,9 +64,12 @@ constexpr float CRUISE_TRIGGER_CANCEL_THRESHOLD = 0.10f;
 constexpr float CRUISE_TRIGGER_RELEASE_THRESHOLD = 0.05f;
 constexpr float MOTOR_ACCELERATION = 510.0f;
 
-// Softwarový watchdog (ochrana proti lagu vstupního vlákna a výpadku DualSense BT streamu)
+// Softwarový watchdog (ochrana proti lagu vstupního vlákna a výpadku DualSense BT / Web streamu)
 constexpr std::int64_t INPUT_THREAD_TIMEOUT_MS = 500;
 constexpr std::int64_t DUALSENSE_BT_TIMEOUT_MS = 300;
+constexpr std::int64_t WEB_CMD_TIMEOUT_MS = 250;
+constexpr float WEB_JOG_MAX_FRAC = 0.40f;
+constexpr float PI_F = 3.14159265f;
 
 // Linux evdev button codes
 constexpr unsigned int CODE_BTN_Z = 0x135;    // DualSense R1 in hid-generic
@@ -121,6 +125,16 @@ std::atomic<InputMode> input_mode{InputMode::None};
 std::atomic<std::int64_t> input_thread_heartbeat_ms{0};
 std::atomic<std::int64_t> ds_bt_last_rx_ms{0};
 std::atomic<bool> ds_bt_stream_active{false};
+
+// Live tuning & Web Control / Jog stav (sdíleno s WebDebugServer)
+std::atomic<int> live_speed_limit_pct{100};
+std::atomic<float> live_motor_accel{MOTOR_ACCELERATION};
+std::atomic<int> live_motor_deadband{MOTOR_DEADBAND};
+std::atomic<bool> web_control_enabled{false};
+std::atomic<float> web_cmd_l{0.0f};
+std::atomic<float> web_cmd_r{0.0f};
+std::atomic<bool> web_cmd_is_jog{false};
+std::atomic<std::int64_t> web_cmd_last_ms{0};
 
 std::int64_t steady_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1045,16 +1059,64 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<bool> enc_reset_requested{false};
-    WebDebugServer web_debug(
-        8080,
-        []() { estop_toggle_seq.fetch_add(1); },
-        [&]() { enc_reset_requested.store(true); });
+    WebDebugServer* web_debug_ptr = nullptr;
+    WebDebugCallbacks web_cbs;
+    web_cbs.on_estop_toggle = []() { estop_toggle_seq.fetch_add(1); };
+    web_cbs.on_enc_reset = [&]() { enc_reset_requested.store(true); };
+    web_cbs.on_tuning = [&](int lim, float acc, int db) {
+        if (lim >= 20 && lim <= 100) live_speed_limit_pct.store(lim);
+        if (acc >= 100.0f && acc <= 1500.0f) live_motor_accel.store(acc);
+        if (db >= 0 && db <= 40) {
+            live_motor_deadband.store(db);
+            left_motor.setDeadband(db);
+            right_motor.setDeadband(db);
+        }
+        if (web_debug_ptr) {
+            std::ostringstream oss;
+            oss << "Live tuning: limit=" << live_speed_limit_pct.load()
+                << "%, rampa=" << static_cast<int>(live_motor_accel.load())
+                << " PWM/s, deadband=" << live_motor_deadband.load();
+            web_debug_ptr->pushLog("INFO", oss.str());
+        }
+    };
+    web_cbs.on_web_mode = [&](bool enabled) {
+        web_control_enabled.store(enabled);
+        web_cmd_l.store(0.0f);
+        web_cmd_r.store(0.0f);
+        web_cmd_is_jog.store(false);
+        if (web_debug_ptr) {
+            web_debug_ptr->pushLog("INFO", enabled ? "Záložní Web Ovládání ZAPNUTO"
+                                                   : "Záložní Web Ovládání VYPNUTO");
+        }
+    };
+    web_cbs.on_web_drive = [](float l, float r, bool is_jog) {
+        web_cmd_l.store(std::clamp(l, -1.0f, 1.0f));
+        web_cmd_r.store(std::clamp(r, -1.0f, 1.0f));
+        web_cmd_is_jog.store(is_jog);
+        web_cmd_last_ms.store(steady_now_ms(), std::memory_order_relaxed);
+    };
+
+    WebDebugServer web_debug(8080, std::move(web_cbs));
+    web_debug_ptr = &web_debug;
     web_debug.start();
+    web_debug.pushLog("INFO", dry_run ? "Start WALL-E v režimu DRY-RUN (simulace)"
+                                      : "Start WALL-E v režimu LIVE (PCB v2.0)");
+    if (!pca_ok) {
+        web_debug.pushLog("ERR", "PCA9685 0x40 nenalezen — E-STOP zamknut (OE=HIGH)!");
+    }
+    if (!battery_sensor.isReady()) {
+        web_debug.pushLog("WARN", "INA219 0x41 nenalezen — telemetrie baterie vypnuta");
+    }
+
+    SystemMetricsReader sys_reader;
+    SystemMetrics sys_metrics = sys_reader.sample();
 
     DualSenseFeedback ds_feedback;
     input_thread_heartbeat_ms.store(steady_now_ms(), std::memory_order_relaxed);
     std::thread input(input_thread);
     notify_systemd("READY=1");
+
+    const auto app_start = std::chrono::steady_clock::now();
 
     bool cruise_active = false;
     float cruise_speed = 0.0f;
@@ -1074,6 +1136,13 @@ int main(int argc, char** argv) {
     int battery_percent = 0;
     bool was_watchdog_tripped = false;
 
+    long long prev_enc_l = 0;
+    long long prev_enc_r = 0;
+    float left_rpm = 0.0f;
+    float right_rpm = 0.0f;
+    float loop_hz = 50.0f;
+    int loop_iter_count = 0;
+
     int last_estop_seq = 0;
     int last_cruise_seq = 0;
     InputMode last_mode = InputMode::None;
@@ -1081,6 +1150,9 @@ int main(int argc, char** argv) {
     auto prev_tick = std::chrono::steady_clock::now();
     auto last_status_log = prev_tick;
     auto last_sd_watchdog = prev_tick;
+    auto last_enc_sample = prev_tick;
+    auto last_hz_sample = prev_tick;
+    auto last_sys_sample = prev_tick;
     auto last_batt_poll = prev_tick - std::chrono::seconds(1);
     auto last_batt_warn = prev_tick - std::chrono::seconds(10);
 
@@ -1103,10 +1175,21 @@ int main(int argc, char** argv) {
             std::chrono::duration<float>(now - prev_tick).count(), 0.0f, 0.1f);
         prev_tick = now;
 
+        ++loop_iter_count;
+        const float hz_dt = std::chrono::duration<float>(now - last_hz_sample).count();
+        if (hz_dt >= 0.5f) {
+            loop_hz = static_cast<float>(loop_iter_count) / hz_dt;
+            loop_iter_count = 0;
+            last_hz_sample = now;
+        }
+
         const InputMode mode = input_mode.load();
         if (mode != last_mode) {
             zero_motion();
             last_mode = mode;
+            if (mode == InputMode::Mouse) web_debug.pushLog("INFO", "Ovladač připojen: Logitech Superstrike");
+            else if (mode == InputMode::DualSense) web_debug.pushLog("INFO", "Ovladač připojen: Sony DualSense");
+            else web_debug.pushLog("WARN", "Fyzický ovladač odpojen — motory zastaveny");
         }
 
         // Process E-STOP toggles
@@ -1125,9 +1208,11 @@ int main(int argc, char** argv) {
                 pca.setOutputEnabled(false);  // HW OE = HIGH (okamžitý E-STOP)
                 ds_feedback.pulse(190, 150, 140);
                 std::cout << "--- E-STOP AKTIVOVÁN (HW OE = HIGH) ---\n";
+                web_debug.pushLog("WARN", "E-STOP AKTIVOVÁN (HW OE = HIGH)");
             } else {
                 pca.setOutputEnabled(true);   // HW OE = LOW (povoleno)
                 std::cout << "--- OVLÁDÁNÍ AKTIVNÍ (HW OE = LOW) ---\n";
+                web_debug.pushLog("INFO", "E-STOP uvolněn — ovládání aktivní (HW OE = LOW)");
             }
         }
 
@@ -1136,7 +1221,7 @@ int main(int argc, char** argv) {
         if (cur_cruise_seq != last_cruise_seq) {
             const int toggles = cur_cruise_seq - last_cruise_seq;
             last_cruise_seq = cur_cruise_seq;
-            if (mode == InputMode::DualSense && controls_enabled) {
+            if (mode == InputMode::DualSense && controls_enabled && !web_control_enabled.load()) {
                 for (int i = 0; i < toggles; ++i) {
                     if (cruise_active) {
                         cruise_active = false;
@@ -1145,6 +1230,7 @@ int main(int argc, char** argv) {
                         cruise_wait_l2_release = false;
                         ds_feedback.pulse(75, 115, 90);
                         std::cout << "[TEMPOMAT] VYPNUT (R1)\n";
+                        web_debug.pushLog("INFO", "Tempomat vypnut (R1)");
                     } else {
                         const float r2 = ds_right_trigger.load();
                         const float l2 = ds_left_trigger.load();
@@ -1155,6 +1241,8 @@ int main(int argc, char** argv) {
                         dpad_speed = 0.0f;
                         ds_feedback.pulse(75, 115, 90);
                         std::cout << "[TEMPOMAT] ZAPNUT: " << static_cast<int>(cruise_speed) << " PWM\n";
+                        web_debug.pushLog("INFO", "Tempomat zapnut: " +
+                            std::to_string(static_cast<int>(cruise_speed)) + " PWM");
                     }
                 }
             }
@@ -1174,31 +1262,66 @@ int main(int argc, char** argv) {
         const bool d_rt = ds_dpad_right.load();
 
         const std::int64_t now_ms = steady_now_ms();
+        const bool web_mode = web_control_enabled.load();
+        const bool web_fresh = (now_ms - web_cmd_last_ms.load(std::memory_order_relaxed)) <= WEB_CMD_TIMEOUT_MS;
+        const float w_l = web_cmd_l.load();
+        const float w_r = web_cmd_r.load();
+        const bool jog_active = web_fresh && web_cmd_is_jog.load() &&
+                                (std::abs(w_l) > 0.01f || std::abs(w_r) > 0.01f);
+
         const bool input_stalled =
             (now_ms - input_thread_heartbeat_ms.load(std::memory_order_relaxed)) > INPUT_THREAD_TIMEOUT_MS;
         const bool bt_stalled =
+            (!web_mode && !jog_active) &&
             (mode == InputMode::DualSense) &&
             ds_bt_stream_active.load(std::memory_order_relaxed) &&
             ((now_ms - ds_bt_last_rx_ms.load(std::memory_order_relaxed)) > DUALSENSE_BT_TIMEOUT_MS);
         const bool watchdog_tripped = input_stalled || bt_stalled;
+        const std::string watchdog_reason = input_stalled ? "INPUT_STALL"
+                                          : (bt_stalled ? "BT_TIMEOUT" : "");
 
         if (watchdog_tripped && !was_watchdog_tripped) {
             if (input_stalled) {
                 std::cerr << "[WATCHDOG] Vstupní vlákno neodpovídá (>" << INPUT_THREAD_TIMEOUT_MS
                           << " ms) — zastavuji motory!\n";
+                web_debug.pushLog("ERR", "WATCHDOG: vstupní vlákno neodpovídá (>500 ms)");
             } else {
                 std::cerr << "[WATCHDOG] Výpadek DualSense BT streamu (>" << DUALSENSE_BT_TIMEOUT_MS
                           << " ms) — zastavuji motory!\n";
+                web_debug.pushLog("ERR", "WATCHDOG: výpadek DualSense BT streamu (>300 ms)");
             }
         } else if (!watchdog_tripped && was_watchdog_tripped) {
             std::cout << "[WATCHDOG] Vstup obnoven.\n";
+            web_debug.pushLog("INFO", "WATCHDOG: vstup obnoven");
         }
         was_watchdog_tripped = watchdog_tripped;
+
+        const float active_accel = live_motor_accel.load();
 
         if (!controls_enabled || watchdog_tripped) {
             zero_motion();
             final_left = 0;
             final_right = 0;
+        } else if (jog_active) {
+            // Bezpečný stolní Jog test (omezeno na max 40 % PWM + 250 ms dead-man pojistka)
+            cruise_active = false;
+            const float target_l = std::clamp(w_l, -WEB_JOG_MAX_FRAC, WEB_JOG_MAX_FRAC) * PWM_MAX;
+            const float target_r = std::clamp(w_r, -WEB_JOG_MAX_FRAC, WEB_JOG_MAX_FRAC) * PWM_MAX;
+            const float max_motor = active_accel * dt;
+            left_motor_ramp += std::clamp(target_l - left_motor_ramp, -max_motor, max_motor);
+            right_motor_ramp += std::clamp(target_r - right_motor_ramp, -max_motor, max_motor);
+            final_left = static_cast<int>(left_motor_ramp);
+            final_right = static_cast<int>(right_motor_ramp);
+        } else if (web_mode) {
+            // Záložní ovládání z prohlížeče (WASD / Touch Joystick) s 250 ms dead-man pojistkou
+            cruise_active = false;
+            const float target_l = web_fresh ? (std::clamp(w_l, -1.0f, 1.0f) * PWM_MAX) : 0.0f;
+            const float target_r = web_fresh ? (std::clamp(w_r, -1.0f, 1.0f) * PWM_MAX) : 0.0f;
+            const float max_motor = active_accel * dt;
+            left_motor_ramp += std::clamp(target_l - left_motor_ramp, -max_motor, max_motor);
+            right_motor_ramp += std::clamp(target_r - right_motor_ramp, -max_motor, max_motor);
+            final_left = static_cast<int>(left_motor_ramp);
+            final_right = static_cast<int>(right_motor_ramp);
         } else if (mode == InputMode::Mouse) {
             const int wdelta = ss_pending_wheel_delta.exchange(0);
             if (wdelta != 0) {
@@ -1285,15 +1408,31 @@ int main(int argc, char** argv) {
                 }
             }
 
-            const float max_motor = MOTOR_ACCELERATION * dt;
+            const float max_motor = active_accel * dt;
             left_motor_ramp += std::clamp(target_left - left_motor_ramp, -max_motor, max_motor);
             right_motor_ramp += std::clamp(target_right - right_motor_ramp, -max_motor, max_motor);
             final_left = static_cast<int>(left_motor_ramp);
             final_right = static_cast<int>(right_motor_ramp);
         }
 
+        // Live omezovač výkonu (Speed Limit 20..100 %)
+        const float limit_scale = static_cast<float>(live_speed_limit_pct.load()) / 100.0f;
+        final_left = static_cast<int>(std::lround(final_left * limit_scale));
+        final_right = static_cast<int>(std::lround(final_right * limit_scale));
+
         left_motor.setSpeed(final_left);
         right_motor.setSpeed(final_right);
+
+        // V --dry-run simulujeme realistické tiky enkodérů (100 RPM @ PWM 255) pro test grafů a odometrie
+        if (dry_run) {
+            constexpr float SIM_MAX_TICKS_PER_S = (100.0f / 60.0f) * walle_pins::ENCODER_COUNTS_PER_OUT_REV;
+            const auto dl = static_cast<long long>(
+                std::llround((left_motor.getSpeed() / static_cast<float>(PWM_MAX)) * SIM_MAX_TICKS_PER_S * dt));
+            const auto dr = static_cast<long long>(
+                std::llround((right_motor.getSpeed() / static_cast<float>(PWM_MAX)) * SIM_MAX_TICKS_PER_S * dt));
+            left_encoder.addSimulatedTicks(dl);
+            right_encoder.addSimulatedTicks(dr);
+        }
 
         // Update DualSense LEDs, adaptive triggers & rumble
         if (mode == InputMode::DualSense) {
@@ -1360,6 +1499,37 @@ int main(int argc, char** argv) {
         if (enc_reset_requested.exchange(false)) {
             left_encoder.clearCount();
             right_encoder.clearCount();
+            prev_enc_l = 0;
+            prev_enc_r = 0;
+            left_rpm = 0.0f;
+            right_rpm = 0.0f;
+            web_debug.pushLog("INFO", "Enkodéry a odometrie vynulovány");
+        }
+
+        // Výpočet otáček (RPM) z enkodérů každých 100 ms (10 Hz)
+        const float enc_dt = std::chrono::duration<float>(now - last_enc_sample).count();
+        if (enc_dt >= 0.1f) {
+            const long long cur_l = left_encoder.getCount();
+            const long long cur_r = right_encoder.getCount();
+            const float raw_rpm_l =
+                (static_cast<float>(cur_l - prev_enc_l) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) *
+                (60.0f / enc_dt);
+            const float raw_rpm_r =
+                (static_cast<float>(cur_r - prev_enc_r) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) *
+                (60.0f / enc_dt);
+            left_rpm += (raw_rpm_l - left_rpm) * 0.45f;
+            right_rpm += (raw_rpm_r - right_rpm) * 0.45f;
+            if (cur_l == prev_enc_l && std::abs(left_rpm) < 0.2f) left_rpm = 0.0f;
+            if (cur_r == prev_enc_r && std::abs(right_rpm) < 0.2f) right_rpm = 0.0f;
+            prev_enc_l = cur_l;
+            prev_enc_r = cur_r;
+            last_enc_sample = now;
+        }
+
+        // Periodické čtení systémových metrik Jetsonu / Linuxu (1 Hz)
+        if (now - last_sys_sample >= std::chrono::seconds(1)) {
+            last_sys_sample = now;
+            sys_metrics = sys_reader.sample();
         }
 
         // Periodické čtení napětí 3S LiPo z INA219 (4 Hz, I2C 0x41)
@@ -1367,6 +1537,12 @@ int main(int argc, char** argv) {
             last_batt_poll = now;
             float v_now = 0.0f;
             if (battery_sensor.readBusVoltage(v_now)) {
+                if (dry_run) {
+                    const float load_frac =
+                        (std::abs(left_motor.getSpeed()) + std::abs(right_motor.getSpeed())) /
+                        (2.0f * PWM_MAX);
+                    v_now = 11.85f - 0.55f * load_frac;  // Simulace poklesu napětí (voltage sag)
+                }
                 battery_ok = true;
                 battery_voltage = v_now;
                 battery_percent = Ina219::estimateLipo3sPercent(v_now);
@@ -1376,10 +1552,18 @@ int main(int argc, char** argv) {
                         std::cerr << "[BATERIE KRITICKÁ] " << std::fixed << std::setprecision(2)
                                   << v_now << " V (" << battery_percent
                                   << " %) — OKAMŽITĚ ODPOJ A NABIJ 3S LiPo!\n" << std::defaultfloat;
+                        std::ostringstream oss;
+                        oss << std::fixed << std::setprecision(2) << "BATERIE KRITICKÁ: " << v_now
+                            << " V (" << battery_percent << " %) — okamžitě nabij!";
+                        web_debug.pushLog("ERR", oss.str());
                     } else if (v_now <= walle_pins::LIPO_3S_WARN_V) {
                         last_batt_warn = now;
                         std::cerr << "[BATERIE NÍZKÁ] " << std::fixed << std::setprecision(2)
                                   << v_now << " V (" << battery_percent << " %)\n" << std::defaultfloat;
+                        std::ostringstream oss;
+                        oss << std::fixed << std::setprecision(2) << "Baterie nízká: " << v_now
+                            << " V (" << battery_percent << " %)";
+                        web_debug.pushLog("WARN", oss.str());
                     }
                 }
             } else {
@@ -1387,21 +1571,56 @@ int main(int argc, char** argv) {
             }
         }
 
+        const float wheel_circ_m = PI_F * walle_pins::TRACK_WHEEL_DIAMETER_M;
+        const long long enc_l_now = left_encoder.getCount();
+        const long long enc_r_now = right_encoder.getCount();
+
         TelemetrySnapshot telem;
-        telem.mode = (mode == InputMode::Mouse) ? "SUPERSTRIKE"
-                   : (mode == InputMode::DualSense ? "DUALSENSE" : "NONE");
+        telem.mode = jog_active ? "JOG"
+                   : (web_mode ? "WEB"
+                   : (mode == InputMode::Mouse ? "SUPERSTRIKE"
+                   : (mode == InputMode::DualSense ? "DUALSENSE" : "NONE")));
         telem.dry_run = dry_run;
         telem.controls_enabled = controls_enabled;
         telem.watchdog_tripped = watchdog_tripped;
+        telem.watchdog_reason = watchdog_reason;
         telem.cruise_active = cruise_active;
         telem.cruise_speed = cruise_speed;
         telem.left_pwm = left_motor.getSpeed();
         telem.right_pwm = right_motor.getSpeed();
-        telem.enc_left = left_encoder.getCount();
-        telem.enc_right = right_encoder.getCount();
+        telem.enc_left = enc_l_now;
+        telem.enc_right = enc_r_now;
+        telem.left_rpm = left_rpm;
+        telem.right_rpm = right_rpm;
+        telem.left_speed_cms = (left_rpm / 60.0f) * wheel_circ_m * 100.0f;
+        telem.right_speed_cms = (right_rpm / 60.0f) * wheel_circ_m * 100.0f;
+        telem.dist_left_m = (static_cast<float>(enc_l_now) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) * wheel_circ_m;
+        telem.dist_right_m = (static_cast<float>(enc_r_now) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) * wheel_circ_m;
         telem.battery_ok = battery_ok;
         telem.battery_voltage = battery_voltage;
         telem.battery_percent = battery_percent;
+        telem.hw_pca_ok = pca.isReady();
+        telem.hw_oe_ok = pca.isOeGpioOk();
+        telem.hw_ina_ok = battery_sensor.isReady();
+        telem.hw_enc_l_ok = left_encoder.isReady();
+        telem.hw_enc_r_ok = right_encoder.isReady();
+        telem.loop_hz = loop_hz;
+        telem.uptime_s = std::chrono::duration<double>(now - app_start).count();
+        telem.cpu_temp_ok = sys_metrics.cpu_temp_ok;
+        telem.cpu_temp_c = sys_metrics.cpu_temp_c;
+        telem.gpu_temp_ok = sys_metrics.gpu_temp_ok;
+        telem.gpu_temp_c = sys_metrics.gpu_temp_c;
+        telem.cpu_load_pct = sys_metrics.cpu_load_pct;
+        telem.ram_used_mb = sys_metrics.ram_used_mb;
+        telem.ram_total_mb = sys_metrics.ram_total_mb;
+        telem.ram_pct = sys_metrics.ram_pct;
+        telem.wifi_ok = sys_metrics.wifi_ok;
+        telem.wifi_dbm = sys_metrics.wifi_dbm;
+        telem.speed_limit_pct = live_speed_limit_pct.load();
+        telem.motor_accel = active_accel;
+        telem.motor_deadband = live_motor_deadband.load();
+        telem.web_control_enabled = web_mode;
+        telem.jog_active = jog_active;
         telem.lx = lx;
         telem.ly = ly;
         telem.rx = ds_right_stick_x.load();

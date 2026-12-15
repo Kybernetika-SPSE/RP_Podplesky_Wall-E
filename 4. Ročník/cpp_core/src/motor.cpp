@@ -61,9 +61,14 @@ void Motor::applySpeed(int speed) {
     pca.setChannelDuty(active_ch, duty);
 }
 
+void Motor::setDeadband(int db) {
+    deadband.store(std::clamp(db, 0, 60));
+}
+
 void Motor::setSpeed(int speed) {
     const int clamped = std::clamp(speed, -PWM_MAX, PWM_MAX);
-    const int effective = (std::abs(clamped) < DEADBAND) ? 0 : clamped;
+    const int db = deadband.load();
+    const int effective = (std::abs(clamped) < db) ? 0 : clamped;
     currentSpeed.store(effective);
     applySpeed(effective);
 }
