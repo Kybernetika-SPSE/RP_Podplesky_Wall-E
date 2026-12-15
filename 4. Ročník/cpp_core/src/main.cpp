@@ -7,9 +7,12 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -21,9 +24,12 @@
 #include <linux/hidraw.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "encoder.h"
+#include "ina219.h"
 #include "motor.h"
 #include "pca9685.h"
 #include "pins.h"
@@ -56,6 +62,10 @@ constexpr float CRUISE_ADJUST_RATE = 120.0f;
 constexpr float CRUISE_TRIGGER_CANCEL_THRESHOLD = 0.10f;
 constexpr float CRUISE_TRIGGER_RELEASE_THRESHOLD = 0.05f;
 constexpr float MOTOR_ACCELERATION = 510.0f;
+
+// Softwarový watchdog (ochrana proti lagu vstupního vlákna a výpadku DualSense BT streamu)
+constexpr std::int64_t INPUT_THREAD_TIMEOUT_MS = 500;
+constexpr std::int64_t DUALSENSE_BT_TIMEOUT_MS = 300;
 
 // Linux evdev button codes
 constexpr unsigned int CODE_BTN_Z = 0x135;    // DualSense R1 in hid-generic
@@ -107,8 +117,73 @@ std::atomic<int> estop_toggle_seq{0};
 std::atomic<int> cruise_toggle_seq{0};
 std::atomic<InputMode> input_mode{InputMode::None};
 
+// Watchdog časové značky (steady_clock v ms)
+std::atomic<std::int64_t> input_thread_heartbeat_ms{0};
+std::atomic<std::int64_t> ds_bt_last_rx_ms{0};
+std::atomic<bool> ds_bt_stream_active{false};
+
+std::int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 void handle_signal(int) {
     g_running.store(false);
+}
+
+void handle_fatal_signal(int sig) {
+    Pca9685::emergencyStopFromSignal();
+    const char msg[] = "\n[FATAL] Pád procesu — HW E-STOP (OE=HIGH) + PCA9685 ALL_OFF aktivovány!\n";
+    (void)::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+void install_fatal_signal_handlers() {
+    struct sigaction sa {};
+    sa.sa_handler = handle_fatal_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+
+    const int fatal_sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL};
+    for (int s : fatal_sigs) {
+        (void)::sigaction(s, &sa, nullptr);
+    }
+
+    std::set_terminate([]() {
+        Pca9685::emergencyStopFromSignal();
+        const char msg[] = "\n[FATAL] Nezachycená výjimka — HW E-STOP (OE=HIGH) aktivován!\n";
+        (void)::write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        std::_Exit(1);
+    });
+}
+
+// Bezknihovní podpora systemd sd_notify (READY=1 / WATCHDOG=1 / STOPPING=1).
+// Mimo systemd (když NOTIFY_SOCKET není nastaveno) tiše nedělá nic.
+void notify_systemd(const char* state) {
+    const char* sock_path = std::getenv("NOTIFY_SOCKET");
+    if (!sock_path || sock_path[0] == '\0') return;
+
+    const std::size_t path_len = std::strlen(sock_path);
+    struct sockaddr_un addr {};
+    if (path_len >= sizeof(addr.sun_path)) return;
+
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path, path_len);
+    socklen_t addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path_len);
+    if (addr.sun_path[0] == '@') {
+        addr.sun_path[0] = '\0';  // abstract Unix domain socket
+    } else {
+        addr.sun_path[path_len] = '\0';
+        addr_len += 1;
+    }
+
+    const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    (void)::sendto(fd, state, std::strlen(state), MSG_NOSIGNAL,
+                   reinterpret_cast<const struct sockaddr*>(&addr), addr_len);
+    ::close(fd);
 }
 
 void clear_inputs() {
@@ -732,6 +807,7 @@ void input_thread() {
     std::uint8_t ds_raw_buf[128]{};
 
     while (g_running.load()) {
+        input_thread_heartbeat_ms.store(steady_now_ms(), std::memory_order_relaxed);
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_probe) {
             if (hid_initialized && !hid) {
@@ -751,6 +827,7 @@ void input_thread() {
                 if (ds_bt_hidraw_fd >= 0) {
                     ::close(ds_bt_hidraw_fd);
                     ds_bt_hidraw_fd = -1;
+                    ds_bt_stream_active.store(false, std::memory_order_relaxed);
                 }
                 if (mouse.fd < 0) mouse = find_mouse_event();
                 set_input_mode(InputMode::Mouse);
@@ -791,6 +868,7 @@ void input_thread() {
                 if (ds_bt_hidraw_fd >= 0) {
                     ::close(ds_bt_hidraw_fd);
                     ds_bt_hidraw_fd = -1;
+                    ds_bt_stream_active.store(false, std::memory_order_relaxed);
                 }
                 set_input_mode(InputMode::None);
                 next_probe = now;
@@ -844,12 +922,15 @@ void input_thread() {
             for (int i = 0; i < 64; ++i) {
                 const ssize_t n = ::read(ds_bt_hidraw_fd, ds_raw_buf, sizeof(ds_raw_buf));
                 if (n > 0) {
-                    if (ds_raw_buf[0] == 0x31) {
+                    if (n >= 11 && ds_raw_buf[0] == 0x31) {
+                        ds_bt_last_rx_ms.store(steady_now_ms(), std::memory_order_relaxed);
+                        ds_bt_stream_active.store(true, std::memory_order_relaxed);
                         parse_dualsense_bt_report31(ds_raw_buf, n);
                     }
                 } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     ::close(ds_bt_hidraw_fd);
                     ds_bt_hidraw_fd = -1;
+                    ds_bt_stream_active.store(false, std::memory_order_relaxed);
                     break;
                 } else {
                     break;
@@ -866,7 +947,9 @@ void input_thread() {
                 if (count == static_cast<ssize_t>(sizeof(event))) {
                     if (mode == InputMode::Mouse) {
                         handle_mouse_event(event);
-                    } else {
+                    } else if (!ds_bt_stream_active.load(std::memory_order_relaxed)) {
+                        // Jakmile běží BT hidraw 0x31, evdev jen vyprázdníme bez zpracování,
+                        // aby nedocházelo ke zdvojeným stiskům R1 / E-STOP ani přepisování os.
                         if (event.type == EV_ABS) {
                             if (event.code == ABS_HAT0Y) {
                                 ds_dpad_up.store(event.value < 0);
@@ -891,6 +974,11 @@ void input_thread() {
                     } else {
                         ::close(dualsense.fd);
                         dualsense = {};
+                        if (ds_bt_hidraw_fd >= 0) {
+                            ::close(ds_bt_hidraw_fd);
+                            ds_bt_hidraw_fd = -1;
+                        }
+                        ds_bt_stream_active.store(false, std::memory_order_relaxed);
                     }
                     set_input_mode(InputMode::None);
                     next_probe = std::chrono::steady_clock::now();
@@ -923,15 +1011,19 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+    install_fatal_signal_handlers();
 
     std::cout << "======================================================\n";
-    std::cout << "  WALL-E C++ Controller (PCB v2.0: PCA9685 + HW E-STOP)\n";
+    std::cout << "  WALL-E C++ Controller (PCB v2.0: PCA9685 + INA219)\n";
     if (dry_run) std::cout << "  REŽIM: --dry-run (bez zápisu na I2C / GPIO)\n";
     std::cout << "======================================================\n";
 
-    // Pinout podle 4. Ročník/ELEKTRO/PCB_Wall-E_v.2.0/PCB.kicad_sch (konektor J2)
+    // Pinout podle 4. Ročník/ELEKTRO/PCB_Wall-E_v.2.0/PCB.kicad_sch (konektor J2 + J27)
     Pca9685 pca(walle_pins::I2C_DEVICE, walle_pins::PCA9685_ADDR, walle_pins::ESTOP_OE_LINE);
-    pca.begin(walle_pins::PCA9685_PWM_FREQ_HZ, dry_run);
+    const bool pca_ok = pca.begin(walle_pins::PCA9685_PWM_FREQ_HZ, dry_run);
+
+    Ina219 battery_sensor(walle_pins::I2C_DEVICE, walle_pins::INA219_ADDR);
+    battery_sensor.begin(dry_run);
 
     Motor left_motor("LEFT", pca, walle_pins::LEFT_LPWM_CH, walle_pins::LEFT_RPWM_CH);
     Motor right_motor("RIGHT", pca, walle_pins::RIGHT_LPWM_CH, walle_pins::RIGHT_RPWM_CH);
@@ -942,7 +1034,15 @@ int main(int argc, char** argv) {
     right_motor.begin(dry_run);
     left_encoder.begin(dry_run);
     right_encoder.begin(dry_run);
-    pca.setOutputEnabled(true);
+
+    bool controls_enabled = false;
+    if (pca_ok) {
+        pca.setOutputEnabled(true);
+        controls_enabled = true;
+    } else {
+        pca.setOutputEnabled(false);
+        std::cerr << "[CHYBA] PCA9685 se nepodařilo inicializovat — E-STOP zůstává ZAMKNUTÝ (HW OE = HIGH)!\n";
+    }
 
     std::atomic<bool> enc_reset_requested{false};
     WebDebugServer web_debug(
@@ -952,9 +1052,10 @@ int main(int argc, char** argv) {
     web_debug.start();
 
     DualSenseFeedback ds_feedback;
+    input_thread_heartbeat_ms.store(steady_now_ms(), std::memory_order_relaxed);
     std::thread input(input_thread);
+    notify_systemd("READY=1");
 
-    bool controls_enabled = true;
     bool cruise_active = false;
     float cruise_speed = 0.0f;
     bool cruise_wait_r2_release = false;
@@ -968,12 +1069,20 @@ int main(int argc, char** argv) {
     float ss_smooth_l = 0.0f;
     float ss_smooth_r = 0.0f;
 
+    bool battery_ok = false;
+    float battery_voltage = 0.0f;
+    int battery_percent = 0;
+    bool was_watchdog_tripped = false;
+
     int last_estop_seq = 0;
     int last_cruise_seq = 0;
     InputMode last_mode = InputMode::None;
 
     auto prev_tick = std::chrono::steady_clock::now();
     auto last_status_log = prev_tick;
+    auto last_sd_watchdog = prev_tick;
+    auto last_batt_poll = prev_tick - std::chrono::seconds(1);
+    auto last_batt_warn = prev_tick - std::chrono::seconds(10);
 
     auto zero_motion = [&]() {
         dpad_speed = 0.0f;
@@ -1008,7 +1117,8 @@ int main(int argc, char** argv) {
             for (int i = 0; i < toggles; ++i) {
                 controls_enabled = !controls_enabled;
             }
-            if (!controls_enabled) {
+            if (!controls_enabled || !pca.isReady()) {
+                controls_enabled = false;
                 zero_motion();
                 left_motor.stop();
                 right_motor.stop();
@@ -1063,7 +1173,29 @@ int main(int argc, char** argv) {
         const bool d_lt = ds_dpad_left.load();
         const bool d_rt = ds_dpad_right.load();
 
-        if (!controls_enabled) {
+        const std::int64_t now_ms = steady_now_ms();
+        const bool input_stalled =
+            (now_ms - input_thread_heartbeat_ms.load(std::memory_order_relaxed)) > INPUT_THREAD_TIMEOUT_MS;
+        const bool bt_stalled =
+            (mode == InputMode::DualSense) &&
+            ds_bt_stream_active.load(std::memory_order_relaxed) &&
+            ((now_ms - ds_bt_last_rx_ms.load(std::memory_order_relaxed)) > DUALSENSE_BT_TIMEOUT_MS);
+        const bool watchdog_tripped = input_stalled || bt_stalled;
+
+        if (watchdog_tripped && !was_watchdog_tripped) {
+            if (input_stalled) {
+                std::cerr << "[WATCHDOG] Vstupní vlákno neodpovídá (>" << INPUT_THREAD_TIMEOUT_MS
+                          << " ms) — zastavuji motory!\n";
+            } else {
+                std::cerr << "[WATCHDOG] Výpadek DualSense BT streamu (>" << DUALSENSE_BT_TIMEOUT_MS
+                          << " ms) — zastavuji motory!\n";
+            }
+        } else if (!watchdog_tripped && was_watchdog_tripped) {
+            std::cout << "[WATCHDOG] Vstup obnoven.\n";
+        }
+        was_watchdog_tripped = watchdog_tripped;
+
+        if (!controls_enabled || watchdog_tripped) {
             zero_motion();
             final_left = 0;
             final_right = 0;
@@ -1230,17 +1362,46 @@ int main(int argc, char** argv) {
             right_encoder.clearCount();
         }
 
+        // Periodické čtení napětí 3S LiPo z INA219 (4 Hz, I2C 0x41)
+        if (battery_sensor.isReady() && (now - last_batt_poll >= std::chrono::milliseconds(250))) {
+            last_batt_poll = now;
+            float v_now = 0.0f;
+            if (battery_sensor.readBusVoltage(v_now)) {
+                battery_ok = true;
+                battery_voltage = v_now;
+                battery_percent = Ina219::estimateLipo3sPercent(v_now);
+                if (!dry_run && v_now > 1.0f && (now - last_batt_warn >= std::chrono::seconds(5))) {
+                    if (v_now <= walle_pins::LIPO_3S_CRIT_V) {
+                        last_batt_warn = now;
+                        std::cerr << "[BATERIE KRITICKÁ] " << std::fixed << std::setprecision(2)
+                                  << v_now << " V (" << battery_percent
+                                  << " %) — OKAMŽITĚ ODPOJ A NABIJ 3S LiPo!\n" << std::defaultfloat;
+                    } else if (v_now <= walle_pins::LIPO_3S_WARN_V) {
+                        last_batt_warn = now;
+                        std::cerr << "[BATERIE NÍZKÁ] " << std::fixed << std::setprecision(2)
+                                  << v_now << " V (" << battery_percent << " %)\n" << std::defaultfloat;
+                    }
+                }
+            } else {
+                battery_ok = false;
+            }
+        }
+
         TelemetrySnapshot telem;
         telem.mode = (mode == InputMode::Mouse) ? "SUPERSTRIKE"
                    : (mode == InputMode::DualSense ? "DUALSENSE" : "NONE");
         telem.dry_run = dry_run;
         telem.controls_enabled = controls_enabled;
+        telem.watchdog_tripped = watchdog_tripped;
         telem.cruise_active = cruise_active;
         telem.cruise_speed = cruise_speed;
         telem.left_pwm = left_motor.getSpeed();
         telem.right_pwm = right_motor.getSpeed();
         telem.enc_left = left_encoder.getCount();
         telem.enc_right = right_encoder.getCount();
+        telem.battery_ok = battery_ok;
+        telem.battery_voltage = battery_voltage;
+        telem.battery_percent = battery_percent;
         telem.lx = lx;
         telem.ly = ly;
         telem.rx = ds_right_stick_x.load();
@@ -1264,17 +1425,29 @@ int main(int argc, char** argv) {
                       << " | E-STOP=" << (controls_enabled ? "OFF" : "ON")
                       << " | CRUISE=" << (cruise_active ? std::to_string(static_cast<int>(cruise_speed)) : "OFF")
                       << " | ENC L=" << left_encoder.getCount()
-                      << " R=" << right_encoder.getCount() << "\n";
+                      << " R=" << right_encoder.getCount();
+            if (battery_ok) {
+                std::cout << " | BAT=" << std::fixed << std::setprecision(2)
+                          << battery_voltage << "V (" << battery_percent << "%)" << std::defaultfloat;
+            }
+            std::cout << "\n";
+        }
+
+        if (now - last_sd_watchdog >= std::chrono::milliseconds(500)) {
+            last_sd_watchdog = now;
+            notify_systemd("WATCHDOG=1");
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
+    notify_systemd("STOPPING=1");
     std::cout << "\n[SHUTDOWN] Zastavuji motory a uvolňuji ovladač...\n";
     web_debug.stop();
     left_motor.shutdown();
     right_motor.shutdown();
     pca.shutdown();
+    battery_sensor.shutdown();
     left_encoder.shutdown();
     right_encoder.shutdown();
     ds_feedback.resetOff();

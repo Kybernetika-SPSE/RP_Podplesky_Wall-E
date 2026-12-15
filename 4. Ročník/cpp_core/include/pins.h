@@ -9,10 +9,10 @@
 //
 // J2 (PCB) | Jetson 40-pin | Signál ze schématu | Tegra234 / Bus | Popis
 // ---------|---------------|--------------------|----------------|-----------------------------
-// Pin  1   | Pin  1        | +3V3 (přes F3 PTC) | —              | Napájení 3.3 V (PCA9685, ENK)
+// Pin  1   | Pin  1        | +3V3 (přes F3 PTC) | —              | Napájení 3.3 V (PCA9685, INA219, ENK)
 // Pin  2   | Pin  9        | GND                | —              | Zem
-// Pin  3   | Pin  3        | I2C_SDA            | /dev/i2c-7     | PCA9685 I2C data (0x40)
-// Pin  4   | Pin  5        | I2C_SCL            | /dev/i2c-7     | PCA9685 I2C clock (0x40)
+// Pin  3   | Pin  3        | I2C_SDA            | /dev/i2c-7     | PCA9685 (0x40) + INA219 (0x41, A0!)
+// Pin  4   | Pin  5        | I2C_SCL            | /dev/i2c-7     | PCA9685 (0x40) + INA219 (0x41, A0!)
 // Pin  5   | Pin  7        | ESTOP_OE           | PAC.06         | HW E-STOP -> J19 -> PCA9685 OE (Active LOW)
 // Pin  6   | Pin 25        | GND                | —              | Zem
 // Pin  7   | Pin 13        | R_ENK_A (přes R3)  | PY.00          | Pravý enkodér kanál A (J17.1)
@@ -25,14 +25,27 @@
 //   CH1 (J20.2) -> L_RPWM (J8.8, levý motor)
 //   CH2 (J20.3) -> R_LPWM (J3.7, pravý motor)
 //   CH3 (J20.4) -> R_RPWM (J3.8, pravý motor)
+//
+// Měření napětí baterie INA219 (J27 na B.Cu):
+//   Sdílí stejnou I2C sběrnici /dev/i2c-7 (Pin 3 SDA, Pin 5 SCL) — nevyžaduje
+//   žádný extra GPIO pin na Jetsonu!
+//   POVINNÉ NA HW: na modulu INA219 propájet plošku A0 -> adresa 0x41
+//   (jinak nastane kolize s PCA9685 na 0x40!).
 // ============================================================================
 
 namespace walle_pins {
 
-// I2C PCA9685 (12-bit HW PWM pro BTS7960)
+// I2C sběrnice (Pin 3 = SDA, Pin 5 = SCL na Jetson Orin Nano 40-pin)
 inline constexpr const char* I2C_DEVICE = "/dev/i2c-7";
+
+// PCA9685 (12-bit HW PWM pro BTS7960) — výchozí adresa bez propojek
 inline constexpr std::uint8_t PCA9685_ADDR = 0x40;
 inline constexpr int PCA9685_PWM_FREQ_HZ = 1000;
+
+// INA219 (měření napětí 3S LiPo na J27.5 = Vin-) — NUTNO propájet A0 na modulu!
+inline constexpr std::uint8_t INA219_ADDR = 0x41;
+inline constexpr float LIPO_3S_WARN_V = 10.50f;  // 3.50 V / článek
+inline constexpr float LIPO_3S_CRIT_V = 9.90f;   // 3.30 V / článek (okamžitě nabít)
 
 // HW + SW E-STOP (Active LOW na PCA9685 OE: 0 = povoleno, 1 = zastaveno)
 inline constexpr const char* ESTOP_OE_LINE = "PAC.06";  // J2 Pin 5 / Jetson Pin 7

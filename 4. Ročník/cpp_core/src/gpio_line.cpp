@@ -61,6 +61,7 @@ bool GpioOutputLine::open(const std::string& line_name,
                           int initial_value) {
     closeLine();
     name = line_name;
+    safe_value = initial_value ? 1 : 0;
 
     const GpioLineLocation loc = findGpioLineByName(line_name);
     if (!loc.found) {
@@ -79,7 +80,7 @@ bool GpioOutputLine::open(const std::string& line_name,
     req.lineoffsets[0] = loc.offset;
     req.lines = 1;
     req.flags = GPIOHANDLE_REQUEST_OUTPUT;
-    req.default_values[0] = initial_value ? 1 : 0;
+    req.default_values[0] = safe_value;
     std::strncpy(req.consumer_label, consumer.c_str(), sizeof(req.consumer_label) - 1);
 
     const int ret = ::ioctl(chip_fd, GPIO_GET_LINEHANDLE_IOCTL, &req);
@@ -104,7 +105,14 @@ bool GpioOutputLine::setValue(int value) {
 
 void GpioOutputLine::closeLine() {
     if (line_fd >= 0) {
-        setValue(0);
+        // Nejdříve zapiš bezpečnou úroveň (pro Active-LOW ESTOP_OE je to 1 = VYPNUTO)
+        setValue(safe_value);
+#ifdef GPIOHANDLE_SET_CONFIG_IOCTL
+        // Přepni pin zpět na vstup (High-Z), aby výstupní latch nepřetlačoval externí pull-up R2
+        struct gpiohandle_config cfg {};
+        cfg.flags = GPIOHANDLE_REQUEST_INPUT;
+        (void)::ioctl(line_fd, GPIOHANDLE_SET_CONFIG_IOCTL, &cfg);
+#endif
         ::close(line_fd);
         line_fd = -1;
     }

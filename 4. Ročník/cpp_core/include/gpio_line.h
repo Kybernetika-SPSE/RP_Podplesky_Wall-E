@@ -17,6 +17,7 @@ GpioLineLocation findGpioLineByName(const std::string& line_name);
 class GpioOutputLine {
 private:
     int line_fd = -1;
+    int safe_value = 0;
     std::string name;
 
 public:
@@ -26,10 +27,12 @@ public:
     GpioOutputLine(const GpioOutputLine&) = delete;
     GpioOutputLine& operator=(const GpioOutputLine&) = delete;
 
+    // initial_value slouží zároveň jako bezpečný stav (safe_value) při closeLine()
     bool open(const std::string& line_name, const std::string& consumer, int initial_value = 0);
     bool setValue(int value);
     void closeLine();
     bool isOpen() const { return line_fd >= 0; }
+    int getFd() const { return line_fd; }
     const std::string& getName() const { return name; }
 };
 

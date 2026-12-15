@@ -10,6 +10,7 @@ struct TelemetrySnapshot {
     std::string mode = "NONE";
     bool dry_run = false;
     bool controls_enabled = true;
+    bool watchdog_tripped = false;
     bool cruise_active = false;
     float cruise_speed = 0.0f;
 
@@ -17,6 +18,10 @@ struct TelemetrySnapshot {
     int right_pwm = 0;
     long long enc_left = 0;
     long long enc_right = 0;
+
+    bool battery_ok = false;
+    float battery_voltage = 0.0f;
+    int battery_percent = 0;
 
     float lx = 0.0f;
     float ly = 0.0f;

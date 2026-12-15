@@ -27,6 +27,10 @@ public:
 
     void shutdown();
 
+    // 100 % async-signal-safe nouzové zastavení (pro SIGSEGV/SIGABRT/std::terminate).
+    // Bez mutexů a alokací: nastaví OE = HIGH (+ INPUT) a pošle ALL_OFF přes I2C.
+    static void emergencyStopFromSignal() noexcept;
+
 private:
     std::string devicePath;
     std::uint8_t i2cAddr;

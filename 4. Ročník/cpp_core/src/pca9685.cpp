@@ -1,6 +1,7 @@
 #include "pca9685.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -9,11 +10,15 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <linux/gpio.h>
 #include <linux/i2c-dev.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace {
+std::atomic<int> s_emergency_oe_fd{-1};
+std::atomic<int> s_emergency_i2c_fd{-1};
+
 constexpr std::uint8_t REG_MODE1       = 0x00;
 constexpr std::uint8_t REG_MODE2       = 0x01;
 constexpr std::uint8_t REG_LED0_ON_L   = 0x06;
@@ -73,6 +78,9 @@ bool Pca9685::begin(int pwm_freq_hz, bool dry_run) {
     if (!oeGpio.open(oeLineName, "walle_estop_oe", 1)) {
         std::cerr << "[PCA9685] VAROVÁNÍ: Nepodařilo se otevřít OE linku " << oeLineName
                   << " (HW E-STOP přes GPIO nebude aktivní).\n";
+        s_emergency_oe_fd.store(-1, std::memory_order_release);
+    } else {
+        s_emergency_oe_fd.store(oeGpio.getFd(), std::memory_order_release);
     }
 
     // 2. Otevři I2C sběrnici
@@ -91,9 +99,11 @@ bool Pca9685::begin(int pwm_freq_hz, bool dry_run) {
         return false;
     }
 
-    // 3. Vynuluj všechny kanály (FULL OFF) před konfigurací
-    const std::uint8_t all_off_pkt[5] = {REG_ALL_ON_L, 0x00, 0x00, 0x00, 0x10};
-    if (!writeBytes(all_off_pkt, sizeof(all_off_pkt))) {
+    // 3. Vynuluj všechny kanály (FULL OFF) po jednotlivých registrech — funguje i když je MODE1_AI=0
+    if (!writeReg(REG_ALL_ON_L, 0x00) ||
+        !writeReg(REG_ALL_ON_H, 0x00) ||
+        !writeReg(REG_ALL_OFF_L, 0x00) ||
+        !writeReg(REG_ALL_OFF_H, 0x10)) {
         std::cerr << "[PCA9685] CHYBA: PCA9685 neodpovídá na adrese 0x" << std::hex
                   << static_cast<int>(i2cAddr) << std::dec << ".\n";
         ::close(i2cFd);
@@ -121,8 +131,18 @@ bool Pca9685::begin(int pwm_freq_hz, bool dry_run) {
     }
 
     std::this_thread::sleep_for(std::chrono::microseconds(600));
-    writeReg(REG_MODE1, static_cast<std::uint8_t>(MODE1_AI | MODE1_RESTART));
+    if (!writeReg(REG_MODE1, static_cast<std::uint8_t>(MODE1_AI | MODE1_RESTART))) {
+        std::cerr << "[PCA9685] CHYBA: Probuzení oscilátoru PCA9685 selhalo.\n";
+        ::close(i2cFd);
+        i2cFd = -1;
+        return false;
+    }
 
+    // Znovu potvrď FULL OFF na všech kanálech s již aktivním MODE1_AI
+    const std::uint8_t all_off_pkt[5] = {REG_ALL_ON_L, 0x00, 0x00, 0x00, 0x10};
+    (void)writeBytes(all_off_pkt, sizeof(all_off_pkt));
+
+    s_emergency_i2c_fd.store(i2cFd, std::memory_order_release);
     ready = true;
     std::cout << "[PCA9685] Aktivní (" << devicePath << " @ 0x" << std::hex
               << static_cast<int>(i2cAddr) << std::dec << ", " << clamped_hz
@@ -169,10 +189,13 @@ void Pca9685::allOff() {
 
 void Pca9685::setOutputEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(ioMutex);
-    outputEnabled = enabled;
-    if (dryRun) return;
+    if (dryRun) {
+        outputEnabled = enabled;
+        return;
+    }
 
     if (!enabled) {
+        outputEnabled = false;
         // Nejprve hardwarově zamkni OE = HIGH, pak vynuluj všechny PWM registry
         if (oeGpio.isOpen()) oeGpio.setValue(1);
         if (ready) {
@@ -180,6 +203,13 @@ void Pca9685::setOutputEnabled(bool enabled) {
             writeBytes(pkt, sizeof(pkt));
         }
     } else {
+        if (!ready) {
+            outputEnabled = false;
+            if (oeGpio.isOpen()) oeGpio.setValue(1);
+            std::cerr << "[PCA9685] Odmítnuto odemknutí OE: PCA9685 není inicializován!\n";
+            return;
+        }
+        outputEnabled = true;
         if (oeGpio.isOpen()) oeGpio.setValue(0);
     }
 }
@@ -187,10 +217,11 @@ void Pca9685::setOutputEnabled(bool enabled) {
 void Pca9685::shutdown() {
     std::lock_guard<std::mutex> lock(ioMutex);
     outputEnabled = false;
+    s_emergency_i2c_fd.store(-1, std::memory_order_release);
+    s_emergency_oe_fd.store(-1, std::memory_order_release);
     if (!dryRun) {
         if (oeGpio.isOpen()) {
-            oeGpio.setValue(1);  // Active LOW -> vypnuto
-            oeGpio.closeLine();  // Externí 2.2k pull-up drží OE = HIGH
+            oeGpio.setValue(1);  // Active LOW -> okamžitě zablokuj výstupy
         }
         if (i2cFd >= 0) {
             const std::uint8_t pkt[5] = {REG_ALL_ON_L, 0x00, 0x00, 0x00, 0x10};
@@ -198,6 +229,37 @@ void Pca9685::shutdown() {
             ::close(i2cFd);
             i2cFd = -1;
         }
+        if (oeGpio.isOpen()) {
+            oeGpio.closeLine();  // Drží safe_value=1 a přepne na INPUT (pull-up R2 drží OE=HIGH)
+        }
     }
     ready = false;
+}
+
+void Pca9685::emergencyStopFromSignal() noexcept {
+    // 1. Okamžitě hardwarově zamkni OE = HIGH (Active LOW -> vypnuto) + přepni na INPUT (pull-up R2)
+    const int oe_fd = s_emergency_oe_fd.load(std::memory_order_acquire);
+    if (oe_fd >= 0) {
+        struct gpiohandle_data data {};
+        data.values[0] = 1;
+        (void)::ioctl(oe_fd, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &data);
+#ifdef GPIOHANDLE_SET_CONFIG_IOCTL
+        struct gpiohandle_config cfg {};
+        cfg.flags = GPIOHANDLE_REQUEST_INPUT;
+        (void)::ioctl(oe_fd, GPIOHANDLE_SET_CONFIG_IOCTL, &cfg);
+#endif
+    }
+
+    // 2. Záloha přes I2C: pošli jednotlivé zápisy FULL OFF (funguje nezávisle na MODE1_AI)
+    const int i2c_fd = s_emergency_i2c_fd.load(std::memory_order_acquire);
+    if (i2c_fd >= 0) {
+        const std::uint8_t r0[2] = {REG_ALL_ON_L, 0x00};
+        const std::uint8_t r1[2] = {REG_ALL_ON_H, 0x00};
+        const std::uint8_t r2[2] = {REG_ALL_OFF_L, 0x00};
+        const std::uint8_t r3[2] = {REG_ALL_OFF_H, 0x10};
+        (void)::write(i2c_fd, r0, sizeof(r0));
+        (void)::write(i2c_fd, r1, sizeof(r1));
+        (void)::write(i2c_fd, r2, sizeof(r2));
+        (void)::write(i2c_fd, r3, sizeof(r3));
+    }
 }

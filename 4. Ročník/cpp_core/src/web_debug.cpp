@@ -33,6 +33,7 @@ constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   .badges { display: flex; gap: 6px; flex-wrap: wrap; }
   .badge { padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 0.8rem; background: #232e3f; color: var(--muted); }
   .b-ok { background: #14532d; color: var(--green); }
+  .b-warn { background: #78350f; color: var(--amber); }
   .b-err { background: #450a0a; color: var(--red); }
   .b-cruise { background: #2e1065; color: var(--purple); }
   .b-blue { background: #0c4a6e; color: var(--blue); }
@@ -62,24 +63,26 @@ constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
       <span id="b-mode" class="badge">NONE</span>
       <span id="b-estop" class="badge b-ok">AKTIVNÍ</span>
       <span id="b-cruise" class="badge">TEMPOMAT OFF</span>
+      <span id="b-batt" class="badge">BAT —</span>
     </div>
   </div>
 
   <div class="grid">
     <div class="card">
-      <h2>Motory (SW PWM 250 Hz)</h2>
-      <div class="kv"><span class="k">Levý pás (Pin 19/21)</span><span id="v-lpwm">0 PWM</span></div>
+      <h2>Motory (PCA9685 HW PWM 1 kHz)</h2>
+      <div class="kv"><span class="k">Levý pás (CH0 / CH1)</span><span id="v-lpwm">0 PWM</span></div>
       <div class="bar-wrap"><div class="bar-mid"></div><div id="bar-l" class="bar-fill"></div><div id="lbl-l" class="bar-lbl">0 %</div></div>
-      <div class="kv"><span class="k">Pravý pás (Pin 7/11)</span><span id="v-rpwm">0 PWM</span></div>
+      <div class="kv"><span class="k">Pravý pás (CH2 / CH3)</span><span id="v-rpwm">0 PWM</span></div>
       <div class="bar-wrap"><div class="bar-mid"></div><div id="bar-r" class="bar-fill"></div><div id="lbl-r" class="bar-lbl">0 %</div></div>
     </div>
 
     <div class="card">
-      <h2>Enkodéry</h2>
+      <h2>Enkodéry &amp; Baterie (INA219 0x41)</h2>
       <div class="kv"><span class="k">Levý (Pin 23 / 29)</span><span id="v-encl">0</span></div>
       <div class="kv"><span class="k">Pravý (Pin 13 / 15)</span><span id="v-encr">0</span></div>
+      <div class="kv"><span class="k">3S LiPo napětí</span><span id="v-batt">—</span></div>
       <div class="kv"><span class="k">Tempomat cíl</span><span id="v-cruise">0 PWM</span></div>
-      <div class="kv"><span class="k">Režim GPIO</span><span id="v-dry">—</span></div>
+      <div class="kv"><span class="k">Režim HW</span><span id="v-dry">—</span></div>
     </div>
 
     <div class="card">
@@ -125,8 +128,16 @@ async function poll() {
     const bm = document.getElementById('b-mode');
     bm.textContent = s.mode; bm.className = 'badge ' + (s.mode === 'NONE' ? '' : 'b-blue');
     const be = document.getElementById('b-estop');
-    be.textContent = s.controls_enabled ? 'AKTIVNÍ' : 'E-STOP';
-    be.className = 'badge ' + (s.controls_enabled ? 'b-ok' : 'b-err');
+    if (!s.controls_enabled) {
+      be.textContent = 'E-STOP';
+      be.className = 'badge b-err';
+    } else if (s.watchdog_tripped) {
+      be.textContent = 'WATCHDOG STOP';
+      be.className = 'badge b-warn';
+    } else {
+      be.textContent = 'AKTIVNÍ';
+      be.className = 'badge b-ok';
+    }
     const bcr = document.getElementById('b-cruise');
     bcr.textContent = s.cruise_active ? ('TEMPOMAT ' + s.cruise_speed.toFixed(0) + ' PWM') : 'TEMPOMAT OFF';
     bcr.className = 'badge ' + (s.cruise_active ? 'b-cruise' : '');
@@ -138,8 +149,21 @@ async function poll() {
 
     document.getElementById('v-encl').textContent = s.enc_left;
     document.getElementById('v-encr').textContent = s.enc_right;
+    const bb = document.getElementById('b-batt');
+    if (s.battery_ok) {
+      const vtxt = s.battery_voltage.toFixed(2) + ' V (' + s.battery_percent + ' %)';
+      document.getElementById('v-batt').textContent = vtxt;
+      bb.textContent = 'BAT ' + s.battery_voltage.toFixed(2) + ' V';
+      if (s.battery_voltage <= 9.90) bb.className = 'badge b-err';
+      else if (s.battery_voltage <= 10.50) bb.className = 'badge b-warn';
+      else bb.className = 'badge b-ok';
+    } else {
+      document.getElementById('v-batt').textContent = 'NEPŘIPOJENO';
+      bb.textContent = 'BAT N/A';
+      bb.className = 'badge';
+    }
     document.getElementById('v-cruise').textContent = s.cruise_active ? (s.cruise_speed.toFixed(1) + ' PWM (' + (s.cruise_speed/2.55).toFixed(0) + '%)') : 'OFF';
-    document.getElementById('v-dry').textContent = s.dry_run ? 'DRY-RUN' : 'LIVE GPIO';
+    document.getElementById('v-dry').textContent = s.dry_run ? 'DRY-RUN' : 'LIVE PCA9685 + GPIO';
 
     document.getElementById('v-trig').textContent = s.r2.toFixed(2) + ' / ' + s.l2.toFixed(2);
     document.getElementById('v-ls').textContent = s.lx.toFixed(2) + ' / ' + s.ly.toFixed(2);
@@ -243,12 +267,16 @@ std::string WebDebugServer::buildJson() const {
        << "\"mode\":\"" << s.mode << "\","
        << "\"dry_run\":" << (s.dry_run ? "true" : "false") << ","
        << "\"controls_enabled\":" << (s.controls_enabled ? "true" : "false") << ","
+       << "\"watchdog_tripped\":" << (s.watchdog_tripped ? "true" : "false") << ","
        << "\"cruise_active\":" << (s.cruise_active ? "true" : "false") << ","
        << "\"cruise_speed\":" << s.cruise_speed << ","
        << "\"left_pwm\":" << s.left_pwm << ","
        << "\"right_pwm\":" << s.right_pwm << ","
        << "\"enc_left\":" << s.enc_left << ","
        << "\"enc_right\":" << s.enc_right << ","
+       << "\"battery_ok\":" << (s.battery_ok ? "true" : "false") << ","
+       << "\"battery_voltage\":" << s.battery_voltage << ","
+       << "\"battery_percent\":" << s.battery_percent << ","
        << "\"lx\":" << s.lx << ","
        << "\"ly\":" << s.ly << ","
        << "\"rx\":" << s.rx << ","

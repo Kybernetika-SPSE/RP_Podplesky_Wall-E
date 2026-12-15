@@ -14,6 +14,7 @@ add_executable(walle_controller
     src/main.cpp
     src/gpio_line.cpp
     src/pca9685.cpp
+    src/ina219.cpp
     src/motor.cpp
     src/encoder.cpp
     src/web_debug.cpp
@@ -25,3 +26,8 @@ add_executable(test_mouse
     src/test_mouse.cpp
 )
 target_link_libraries(test_mouse pthread)
+
+add_executable(walle_estop_safe
+    src/estop_safe.cpp
+    src/gpio_line.cpp
+)
