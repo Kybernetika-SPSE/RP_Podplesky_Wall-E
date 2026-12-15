@@ -7,7 +7,8 @@ Wants=bluetooth.target
 Type=notify
 # UPRAV uživatele a cesty podle umístění repozitáře na tvém Jetsonu:
 User=tomas
-SupplementaryGroups=gpio i2c input dialout
+SupplementaryGroups=gpio i2c input dialout netdev bluetooth
+Environment=WALLE_ADMIN_PIN=walle2026
 WorkingDirectory="/home/tomas/Desktop/Wall-e/4. Ročník/cpp_core/build"
 ExecStart="/home/tomas/Desktop/Wall-e/4. Ročník/cpp_core/build/walle_controller"
 

@@ -142,6 +142,55 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
   .legend { display: flex; gap: 10px; flex-wrap: wrap; font-family: monospace; font-size: 0.72rem; color: var(--muted); }
   .leg-i { display: flex; align-items: center; gap: 4px; }
   .leg-sw { width: 10px; height: 3px; display: inline-block; }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 10px; }
+  .tab-btn {
+    flex: 1; padding: 9px 12px; background: var(--card); color: var(--muted);
+    border: 1px solid var(--border); border-radius: 8px; font-weight: 700; font-size: 0.85rem;
+  }
+  .tab-btn.active { background: #172538; color: var(--blue); border-color: #0284c7; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  .pin-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    background: #1a1510; border: 1px solid #854d0e; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+  }
+  .pin-bar.unlocked { background: #0d2419; border-color: #166534; }
+  .row-inline { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .inp {
+    background: #090d13; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 7px 10px; font-family: monospace; font-size: 0.84rem; outline: none;
+    -webkit-user-select: text; user-select: text;
+  }
+  .inp:focus { border-color: var(--blue); }
+  .btn-sm { padding: 5px 9px; font-size: 0.76rem; border-radius: 6px; }
+  .btn-ok { background: #14532d; color: #bbf7d0; border-color: #22c55e; }
+  .btn-warn { background: #78350f; color: #fde68a; border-color: #f59e0b; }
+  .btn-danger { background: #7f1d1d; color: #fecaca; border-color: #ef4444; }
+  .btn-blue { background: #0c4a6e; color: #bae6fd; border-color: #38bdf8; }
+  .list-box {
+    background: var(--card2); border: 1px solid var(--border); border-radius: 8px;
+    max-height: 220px; overflow-y: auto; display: flex; flex-direction: column;
+  }
+  .list-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 7px 9px; border-bottom: 1px solid #1b2432; font-family: monospace; font-size: 0.8rem;
+  }
+  .list-item:last-child { border-bottom: none; }
+  .term-out {
+    background: #06090e; border: 1px solid var(--border); border-radius: 8px;
+    height: 300px; overflow-y: auto; padding: 9px 11px;
+    font-family: ui-monospace, 'Cascadia Mono', monospace; font-size: 0.8rem; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word; -webkit-user-select: text; user-select: text;
+  }
+  .t-cmd { color: #38bdf8; font-weight: 700; }
+  .t-err { color: #f87171; }
+  .t-ok { color: #4ade80; }
+  .t-dim { color: #64748b; }
+  .term-form { display: flex; gap: 6px; align-items: center; }
+  .term-prompt { font-family: monospace; font-size: 0.8rem; color: var(--amber); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .quick-cmds { display: flex; gap: 5px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -167,6 +216,12 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
     <button class="btn-sec" onclick="exportCsv()">EXPORT CSV (<span id="csv-cnt">0</span>)</button>
   </div>
 
+  <div class="tabs">
+    <button id="tb-main" class="tab-btn active" onclick="switchTab('main')">ŘÍZENÍ &amp; TELEMETRIE</button>
+    <button id="tb-sys" class="tab-btn" onclick="switchTab('sys')">WI-FI · BLUETOOTH · TERMINÁL</button>
+  </div>
+
+  <div id="pane-main" class="tab-pane active">
   <div class="grid">
     <!-- 1. Pohon + Enkodery + 2D WALL-E -->
     <div class="card c-6">
@@ -325,6 +380,102 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
         <span class="hint" id="v-log-cnt">0 událostí</span>
       </div>
       <div id="log-box" class="log-box"></div>
+    </div>
+  </div>
+  </div>
+
+  <!-- ZÁLOŽKA 2: WI-FI · BLUETOOTH · TERMINÁL -->
+  <div id="pane-sys" class="tab-pane">
+    <div id="pin-bar" class="pin-bar">
+      <div>
+        <div style="font-size:0.86rem;font-weight:700" id="pin-title">Správa Jetsonu ZAMČENA (vyžaduje Admin PIN)</div>
+        <div class="hint" id="pin-sub">Chrání Wi-Fi, Bluetooth a Terminál před ostatními na stejné síti (výchozí PIN: walle2026 / env WALLE_ADMIN_PIN)</div>
+      </div>
+      <div class="row-inline">
+        <input id="inp-pin" class="inp" type="password" placeholder="Admin PIN" style="width:150px" onkeydown="if(event.key==='Enter')unlockAdmin()">
+        <button id="btn-pin-unlock" class="btn-sm btn-warn" onclick="unlockAdmin()">ODEMKNOUT</button>
+        <button id="btn-pin-lock" class="btn-sm btn-sec" style="display:none" onclick="lockAdmin()">ZAMKNOUT</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <!-- Wi-Fi ovládání -->
+      <div class="card c-6">
+        <div class="card-hdr">
+          <h2>Wi-Fi (NetworkManager)</h2>
+          <div class="row-inline">
+            <button class="btn-sm btn-sec" onclick="refreshWifi()">Obnovit</button>
+            <button class="btn-sm btn-blue" onclick="scanWifi()">Skenovat sítě</button>
+          </div>
+        </div>
+        <div>
+          <div class="kv"><span class="k">Rozhraní / Stav</span><span class="v" id="wf-iface">—</span></div>
+          <div class="kv"><span class="k">Aktivní síť / IP</span><span class="v" id="wf-ssid">—</span></div>
+        </div>
+        <div class="row-inline">
+          <button class="btn-sm btn-warn" onclick="wifiAp('up')">Zapnout AP WALL-E (10.42.0.1)</button>
+          <button class="btn-sm btn-ok" onclick="wifiAp('down')">Shodit AP → Klient</button>
+        </div>
+        <div class="hint">Uložené profily:</div>
+        <div id="wf-profiles" class="list-box"><div class="list-item"><span class="k">Klikni na Obnovit...</span></div></div>
+        <div class="hint">Připojit k Wi-Fi (nebo klikni na síť ze skenu níže):</div>
+        <div class="row-inline">
+          <input id="wf-in-ssid" class="inp" type="text" placeholder="SSID" style="flex:1;min-width:120px">
+          <input id="wf-in-pass" class="inp" type="password" placeholder="Heslo (prázdné = open)" style="flex:1;min-width:130px">
+          <button class="btn-sm btn-ok" onclick="connectWifi()">Připojit</button>
+        </div>
+        <div id="wf-nets" class="list-box"><div class="list-item"><span class="k">Klikni na Skenovat sítě...</span></div></div>
+        <div class="hint" id="wf-msg"></div>
+      </div>
+
+      <!-- Bluetooth ovládání -->
+      <div class="card c-6">
+        <div class="card-hdr">
+          <h2>Bluetooth (BlueZ / DualSense)</h2>
+          <div class="row-inline">
+            <button class="btn-sm btn-sec" onclick="refreshBt()">Obnovit</button>
+            <button id="btn-bt-scan" class="btn-sm btn-blue" onclick="scanBt()">Skenovat (6 s)</button>
+          </div>
+        </div>
+        <div class="kv"><span class="k">Adaptér / Skenování</span><span class="v" id="bt-state">—</span></div>
+        <div class="row-inline">
+          <button class="btn-sm btn-ok" onclick="btAction('power_on','')">BT Zapnout</button>
+          <button class="btn-sm btn-danger" onclick="btAction('power_off','')">BT Vypnout</button>
+          <span class="hint">Pro párování DualSense drž Create + PS (modře bliká)</span>
+        </div>
+        <div id="bt-devs" class="list-box" style="max-height:310px"><div class="list-item"><span class="k">Klikni na Obnovit...</span></div></div>
+        <div class="hint" id="bt-msg"></div>
+      </div>
+
+      <!-- Terminál na Jetsonu -->
+      <div class="card c-12">
+        <div class="card-hdr">
+          <h2>Terminál na Jetsonu (bash · timeout 15 s)</h2>
+          <div class="row-inline">
+            <span class="hint" id="term-status">Připraven (neinteraktivní příkazy, podporuje cd)</span>
+            <button class="btn-sm btn-sec" onclick="clearTerm()">Smazat výstup</button>
+          </div>
+        </div>
+        <div class="quick-cmds">
+          <button class="btn-sm btn-sec" onclick="runQuick('i2cdetect -y -r 7')">i2cdetect</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('gpioinfo | grep -E \"PAC\\.06|PY\\.00|PN\\.01|PZ\\.03|PQ\\.05\"')">gpioinfo</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('ip -br a')">ip -br a</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('nmcli device status')">nmcli</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('bluetoothctl devices')">bt devices</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('journalctl -u walle-controller -n 30 --no-pager')">log služby</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('git status -s')">git status</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('git pull')">git pull</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('free -h && df -h /')">RAM / disk</button>
+          <button class="btn-sm btn-sec" onclick="runQuick('ls -la')">ls -la</button>
+        </div>
+        <div id="term-out" class="term-out"><span class="t-dim">Odemkni Admin PIN a zadej příkaz (Enter = spustit, šipky ▲▼ = historie, nepodporuje interaktivní vim/htop).</span>
+</div>
+        <div class="term-form">
+          <span id="term-prompt" class="term-prompt">~ $</span>
+          <input id="term-in" class="inp" type="text" placeholder="Zadej bash příkaz na Jetsonu..." style="flex:1" autocomplete="off" spellcheck="false">
+          <button id="btn-term-run" class="btn-sm btn-blue" onclick="runTermInput()">Spustit</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -870,6 +1021,341 @@ async function poll() {
 
 setInterval(poll, 50);
 poll();
+
+// ============================================================================
+// ZÁLOŽKA 2: ADMIN PIN, WI-FI, BLUETOOTH, TERMINÁL
+// ============================================================================
+let adminPin = sessionStorage.getItem('walle_admin_pin') || '';
+let adminUnlocked = false;
+let termCwd = '';
+let termBusy = false;
+const termHist = [];
+let termHistIdx = -1;
+
+function switchTab(tab) {
+  document.getElementById('pane-main').classList.toggle('active', tab === 'main');
+  document.getElementById('pane-sys').classList.toggle('active', tab === 'sys');
+  document.getElementById('tb-main').classList.toggle('active', tab === 'main');
+  document.getElementById('tb-sys').classList.toggle('active', tab === 'sys');
+  if (tab === 'sys') {
+    refreshWifi();
+    refreshBt();
+    if (adminPin && !adminUnlocked) verifyStoredPin();
+  }
+}
+
+function setPinUi(ok, msg) {
+  adminUnlocked = ok;
+  const bar = document.getElementById('pin-bar');
+  bar.className = 'pin-bar' + (ok ? ' unlocked' : '');
+  document.getElementById('pin-title').textContent = ok
+    ? 'Správa Jetsonu ODEMČENA (Wi-Fi · Bluetooth · Terminál aktivní)'
+    : ('Správa Jetsonu ZAMČENA' + (msg ? (' — ' + msg) : ' (vyžaduje Admin PIN)'));
+  document.getElementById('inp-pin').style.display = ok ? 'none' : '';
+  document.getElementById('btn-pin-unlock').style.display = ok ? 'none' : '';
+  document.getElementById('btn-pin-lock').style.display = ok ? '' : 'none';
+}
+
+async function apiPost(url, formObj) {
+  const body = formObj ? new URLSearchParams(formObj).toString() : '';
+  const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+  if (adminPin) headers['X-Admin-Pin'] = adminPin;
+  const r = await fetch(url, { method: 'POST', headers, body, cache: 'no-store' });
+  const data = await r.json();
+  if (r.status === 401) setPinUi(false, data.error || 'Neplatný PIN');
+  return { status: r.status, data };
+}
+
+async function verifyStoredPin() {
+  try {
+    const { status } = await apiPost('/api/auth/check', {});
+    if (status === 200) setPinUi(true);
+    else { adminPin = ''; sessionStorage.removeItem('walle_admin_pin'); setPinUi(false); }
+  } catch (_) {}
+}
+
+async function unlockAdmin() {
+  const v = document.getElementById('inp-pin').value;
+  if (!v) return;
+  adminPin = v;
+  try {
+    const { status, data } = await apiPost('/api/auth/check', {});
+    if (status === 200) {
+      sessionStorage.setItem('walle_admin_pin', adminPin);
+      document.getElementById('inp-pin').value = '';
+      setPinUi(true);
+    } else {
+      adminPin = '';
+      setPinUi(false, data.error || 'Nesprávný PIN');
+    }
+  } catch (e) {
+    setPinUi(false, 'Chyba spojení');
+  }
+}
+
+function lockAdmin() {
+  adminPin = '';
+  sessionStorage.removeItem('walle_admin_pin');
+  setPinUi(false);
+}
+
+// --- Wi-Fi ---
+async function refreshWifi() {
+  try {
+    const r = await fetch('/api/wifi/status', { cache: 'no-store' });
+    const s = await r.json();
+    document.getElementById('wf-iface').textContent = s.nmcli_ok
+      ? ((s.iface || '—') + ' / ' + (s.state || '—'))
+      : ('CHYBA: ' + (s.error || 'nmcli'));
+    document.getElementById('wf-ssid').textContent =
+      (s.active_ssid || 'nepřipojeno') + (s.ap_active ? ' [AP]' : '') +
+      (s.ip_addr ? (' · ' + s.ip_addr) : '');
+
+    const box = document.getElementById('wf-profiles');
+    box.innerHTML = '';
+    if (!s.profiles || !s.profiles.length) {
+      box.innerHTML = '<div class="list-item"><span class="k">Žádné uložené Wi-Fi profily</span></div>';
+    } else {
+      s.profiles.forEach(p => {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const left = document.createElement('span');
+        left.textContent = (p.active ? '● ' : '○ ') + p.name;
+        left.style.color = p.active ? '#22c55e' : '#cbd5e1';
+        const btn = document.createElement('button');
+        btn.className = 'btn-sm ' + (p.active ? 'btn-danger' : 'btn-ok');
+        btn.textContent = p.active ? 'Odpojit' : 'Připojit';
+        btn.onclick = () => wifiProfile(p.name, p.active ? 'down' : 'up');
+        row.appendChild(left);
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    }
+  } catch (e) {
+    document.getElementById('wf-msg').textContent = 'Chyba načtení Wi-Fi stavu.';
+  }
+}
+
+async function scanWifi() {
+  const msg = document.getElementById('wf-msg');
+  msg.textContent = 'Skenuji Wi-Fi sítě...';
+  try {
+    const { status, data } = await apiPost('/api/wifi/scan', {});
+    if (status !== 200 || !data.ok) { msg.textContent = 'Chyba: ' + (data.error || status); return; }
+    const box = document.getElementById('wf-nets');
+    box.innerHTML = '';
+    if (!data.networks || !data.networks.length) {
+      box.innerHTML = '<div class="list-item"><span class="k">Žádné sítě v dosahu</span></div>';
+    } else {
+      data.networks.forEach(n => {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const left = document.createElement('span');
+        left.textContent = (n.in_use ? '★ ' : '') + n.ssid + '  [' + n.signal + '% · ' + n.security + ']';
+        left.style.color = n.in_use ? '#22c55e' : '#ecf2f8';
+        const btn = document.createElement('button');
+        btn.className = 'btn-sm btn-blue';
+        btn.textContent = 'Vybrat';
+        btn.onclick = () => {
+          document.getElementById('wf-in-ssid').value = n.ssid;
+          document.getElementById('wf-in-pass').focus();
+        };
+        row.appendChild(left);
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    }
+    msg.textContent = 'Nalezeno ' + data.networks.length + ' sítí.';
+  } catch (e) {
+    msg.textContent = 'Chyba skenování.';
+  }
+}
+
+async function connectWifi() {
+  const ssid = document.getElementById('wf-in-ssid').value.trim();
+  const password = document.getElementById('wf-in-pass').value;
+  if (!ssid) return;
+  const msg = document.getElementById('wf-msg');
+  msg.textContent = 'Připojuji k ' + ssid + '...';
+  try {
+    const { data } = await apiPost('/api/wifi/connect', { ssid, password });
+    msg.textContent = (data.ok ? 'OK: ' : 'CHYBA: ') + (data.output || data.error || '');
+    document.getElementById('wf-in-pass').value = '';
+    setTimeout(refreshWifi, 1000);
+  } catch (_) { msg.textContent = 'Spojení přerušeno (pravděpodobně se změnila Wi-Fi / IP).'; }
+}
+
+async function wifiProfile(name, action) {
+  const msg = document.getElementById('wf-msg');
+  msg.textContent = 'Přepínám profil ' + name + ' -> ' + action + '...';
+  try {
+    const { data } = await apiPost('/api/wifi/profile', { name, action });
+    msg.textContent = (data.ok ? 'OK: ' : 'CHYBA: ') + (data.output || data.error || '');
+    setTimeout(refreshWifi, 1000);
+  } catch (_) { msg.textContent = 'Spojení přerušeno (pravděpodobně se změnila síť).'; }
+}
+
+async function wifiAp(action) {
+  const msg = document.getElementById('wf-msg');
+  msg.textContent = action === 'up' ? 'Zapínám AP WALL-E (10.42.0.1)...' : 'Vypínám AP walle-ap...';
+  try {
+    const { data } = await apiPost('/api/wifi/ap', { action });
+    msg.textContent = (data.ok ? 'OK: ' : 'CHYBA: ') + (data.output || data.error || '');
+    setTimeout(refreshWifi, 1200);
+  } catch (_) { msg.textContent = 'Spojení přerušeno (připoj se na novou Wi-Fi / 10.42.0.1:8080).'; }
+}
+
+// --- Bluetooth ---
+function renderBtStatus(s) {
+  document.getElementById('bt-state').textContent = s.bt_ok
+    ? ((s.powered ? 'ZAPNUTO' : 'VYPNUTO') + (s.discovering ? ' · SKENUJI' : ''))
+    : ('CHYBA: ' + (s.error || 'bluetoothctl'));
+  const box = document.getElementById('bt-devs');
+  box.innerHTML = '';
+  if (!s.devices || !s.devices.length) {
+    box.innerHTML = '<div class="list-item"><span class="k">Žádná Bluetooth zařízení</span></div>';
+    return;
+  }
+  s.devices.forEach(d => {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const left = document.createElement('div');
+    const isDs = (d.name || '').toLowerCase().includes('dualsense') || (d.name || '').toLowerCase().includes('wireless controller');
+    left.textContent = (d.connected ? '● ' : (d.paired ? '◐ ' : '○ ')) +
+      (isDs ? '[DualSense] ' : '') + d.name + ' (' + d.mac + ')';
+    left.style.color = d.connected ? '#22c55e' : (isDs ? '#38bdf8' : '#cbd5e1');
+
+    const acts = document.createElement('div');
+    acts.className = 'row-inline';
+    const mk = (lbl, cls, act) => {
+      const b = document.createElement('button');
+      b.className = 'btn-sm ' + cls;
+      b.textContent = lbl;
+      b.onclick = () => btAction(act, d.mac);
+      acts.appendChild(b);
+    };
+    if (!d.paired) mk('Spárovat', 'btn-blue', 'pair');
+    if (d.connected) mk('Odpojit', 'btn-warn', 'disconnect');
+    else mk('Připojit', 'btn-ok', 'connect');
+    mk('Smazat', 'btn-danger', 'remove');
+
+    row.appendChild(left);
+    row.appendChild(acts);
+    box.appendChild(row);
+  });
+}
+
+async function refreshBt() {
+  try {
+    const r = await fetch('/api/bt/status', { cache: 'no-store' });
+    renderBtStatus(await r.json());
+  } catch (_) { document.getElementById('bt-msg').textContent = 'Chyba načtení BT.'; }
+}
+
+async function scanBt() {
+  const btn = document.getElementById('btn-bt-scan');
+  const msg = document.getElementById('bt-msg');
+  btn.disabled = true;
+  msg.textContent = 'Skenuji Bluetooth (6 s)...';
+  try {
+    const { status, data } = await apiPost('/api/bt/scan', {});
+    if (status === 200) {
+      renderBtStatus(data);
+      msg.textContent = 'Sken hotov (' + (data.devices ? data.devices.length : 0) + ' zařízení).';
+    } else {
+      msg.textContent = 'Chyba: ' + (data.error || status);
+    }
+  } catch (_) { msg.textContent = 'Chyba BT skenu.'; }
+  btn.disabled = false;
+}
+
+async function btAction(action, mac) {
+  const msg = document.getElementById('bt-msg');
+  msg.textContent = 'Bluetooth: ' + action + ' ' + mac + '...';
+  try {
+    const { data } = await apiPost('/api/bt/action', { action, mac });
+    msg.textContent = (data.ok ? 'OK: ' : 'Výstup: ') + (data.output || data.error || '');
+    setTimeout(refreshBt, 600);
+  } catch (_) { msg.textContent = 'Chyba Bluetooth akce.'; }
+}
+
+// --- Terminál ---
+function appendTerm(cls, text) {
+  const out = document.getElementById('term-out');
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.textContent = text;
+  out.appendChild(span);
+  out.scrollTop = out.scrollHeight;
+}
+
+function clearTerm() {
+  document.getElementById('term-out').innerHTML = '';
+}
+
+async function execTerm(cmd) {
+  if (termBusy || !cmd.trim()) return;
+  termBusy = true;
+  document.getElementById('btn-term-run').disabled = true;
+  document.getElementById('term-status').textContent = 'Spouštím příkaz...';
+  appendTerm('t-cmd', (termCwd || '~') + ' $ ' + cmd + '\n');
+  try {
+    const { status, data } = await apiPost('/api/sys/exec', { cmd, cwd: termCwd });
+    if (status !== 200) {
+      appendTerm('t-err', '[CHYBA ' + status + '] ' + (data.error || 'Nepovolený přístup') + '\n');
+    } else {
+      if (data.cwd) {
+        termCwd = data.cwd;
+        document.getElementById('term-prompt').textContent = termCwd + ' $';
+      }
+      if (data.output) appendTerm('', data.output + (data.output.endsWith('\n') ? '' : '\n'));
+      appendTerm(data.exit_code === 0 ? 't-ok' : 't-err',
+        '[exit ' + data.exit_code + (data.timed_out ? ' · TIMEOUT' : '') + ']\n');
+    }
+  } catch (e) {
+    appendTerm('t-err', '[Chyba spojení se serverem]\n');
+  }
+  termBusy = false;
+  document.getElementById('btn-term-run').disabled = false;
+  document.getElementById('term-status').textContent = 'Připraven';
+  document.getElementById('term-in').focus();
+}
+
+function runTermInput() {
+  const inp = document.getElementById('term-in');
+  const cmd = inp.value.trim();
+  if (!cmd) return;
+  if (!termHist.length || termHist[termHist.length - 1] !== cmd) termHist.push(cmd);
+  termHistIdx = termHist.length;
+  inp.value = '';
+  execTerm(cmd);
+}
+
+function runQuick(cmd) {
+  execTerm(cmd);
+}
+
+document.getElementById('term-in').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    runTermInput();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (termHist.length && termHistIdx > 0) {
+      termHistIdx--;
+      e.target.value = termHist[termHistIdx];
+    }
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (termHistIdx < termHist.length - 1) {
+      termHistIdx++;
+      e.target.value = termHist[termHistIdx];
+    } else {
+      termHistIdx = termHist.length;
+      e.target.value = '';
+    }
+  }
+});
 </script>
 </body>
 </html>

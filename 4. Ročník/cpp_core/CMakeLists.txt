@@ -18,6 +18,7 @@ add_executable(walle_controller
     src/motor.cpp
     src/encoder.cpp
     src/sys_metrics.cpp
+    src/sys_control.cpp
     src/web_debug.cpp
 )
 

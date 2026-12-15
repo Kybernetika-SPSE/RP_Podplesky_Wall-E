@@ -1096,9 +1096,15 @@ int main(int argc, char** argv) {
         web_cmd_last_ms.store(steady_now_ms(), std::memory_order_relaxed);
     };
 
-    WebDebugServer web_debug(8080, std::move(web_cbs));
+    const char* env_pin = std::getenv("WALLE_ADMIN_PIN");
+    const std::string admin_pin = (env_pin && env_pin[0] != '\0') ? std::string(env_pin) : std::string("walle2026");
+
+    WebDebugServer web_debug(8080, std::move(web_cbs), admin_pin);
     web_debug_ptr = &web_debug;
     web_debug.start();
+    std::cout << "[WEB] Admin PIN pro Wi-Fi / Bluetooth / Terminál je aktivní"
+              << ((env_pin && env_pin[0] != '\0') ? " (z env WALLE_ADMIN_PIN).\n"
+                                                  : " (výchozí: walle2026, změna přes WALLE_ADMIN_PIN).\n");
     web_debug.pushLog("INFO", dry_run ? "Start WALL-E v režimu DRY-RUN (simulace)"
                                       : "Start WALL-E v režimu LIVE (PCB v2.0)");
     if (!pca_ok) {

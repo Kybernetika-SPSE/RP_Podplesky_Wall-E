@@ -100,7 +100,9 @@ private:
 
     int port = 8080;
     int listen_fd = -1;
+    std::string admin_pin;
     std::atomic<bool> running{false};
+    std::atomic<int> active_workers{0};
     std::thread server_thread;
     std::chrono::steady_clock::time_point start_time;
 
@@ -116,7 +118,7 @@ private:
     std::string buildJson() const;
 
 public:
-    WebDebugServer(int listen_port, WebDebugCallbacks cbs);
+    WebDebugServer(int listen_port, WebDebugCallbacks cbs, std::string pin = "walle2026");
     ~WebDebugServer();
 
     WebDebugServer(const WebDebugServer&) = delete;
