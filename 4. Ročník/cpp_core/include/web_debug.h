@@ -55,10 +55,20 @@ struct TelemetrySnapshot {
     bool wifi_ok = false;
     int wifi_dbm = 0;
 
-    // Live tuning & Web control stav
+    // Live tuning, PID & Web control stav
     int speed_limit_pct = 100;
     float motor_accel = 510.0f;
     int motor_deadband = 15;
+    bool pid_enabled = true;
+    bool pid_enc_fault = false;
+    std::string pid_fault_side;
+    float target_rpm_l = 0.0f;
+    float target_rpm_r = 0.0f;
+    float pid_kp = 2.20f;
+    float pid_ki = 5.50f;
+    float pid_kd = 0.05f;
+    float pid_ksync = 1.20f;
+    float pid_max_rpm = 95.0f;
     bool web_control_enabled = false;
     bool jog_active = false;
 
@@ -85,6 +95,7 @@ struct WebDebugCallbacks {
     std::function<void()> on_estop_toggle;
     std::function<void()> on_enc_reset;
     std::function<void(int speed_limit_pct, float accel, int deadband)> on_tuning;
+    std::function<void(int enabled, float kp, float ki, float kd, float ksync, float max_rpm)> on_pid;
     std::function<void(bool enabled)> on_web_mode;
     std::function<void(float left, float right, bool is_jog)> on_web_drive;
 };

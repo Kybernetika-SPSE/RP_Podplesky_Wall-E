@@ -203,6 +203,7 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
       <span id="b-conn" class="badge">PŘIPOJUJI...</span>
       <span id="b-mode" class="badge">NONE</span>
       <span id="b-estop" class="badge b-ok">AKTIVNÍ</span>
+      <span id="b-pid" class="badge b-ok">PID ON</span>
       <span id="b-cruise" class="badge">TEMPOMAT OFF</span>
       <span id="b-batt" class="badge">BAT —</span>
       <span id="b-loop" class="badge">0 Hz</span>
@@ -236,6 +237,7 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
           <div class="kv" style="margin-top:6px"><span class="k">Pravý pás (CH2 / CH3)</span><span class="v" id="v-rpwm">0 PWM</span></div>
           <div class="bar-wrap"><div class="bar-mid"></div><div id="bar-r" class="bar-fill"></div><div id="lbl-r" class="bar-lbl">0 %</div></div>
           <div style="margin-top:8px">
+            <div class="kv"><span class="k">Cíl PID L / R</span><span class="v" id="v-trpm">0.0 / 0.0 RPM</span></div>
             <div class="kv"><span class="k">Otáčky L / R (ΔRPM)</span><span class="v" id="v-rpm">0.0 / 0.0 (0.0)</span></div>
             <div class="kv"><span class="k">Rychlost L / R</span><span class="v" id="v-cms">0.0 / 0.0 cm/s</span></div>
             <div class="kv"><span class="k">Ujetá dráha L / R</span><span class="v" id="v-dist">0.00 / 0.00 m</span></div>
@@ -279,6 +281,7 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
           <span class="leg-i"><span class="leg-sw" style="background:#38bdf8"></span>PWM R</span>
           <span class="leg-i"><span class="leg-sw" style="background:#f59e0b"></span>RPM L</span>
           <span class="leg-i"><span class="leg-sw" style="background:#a78bfa"></span>RPM R</span>
+          <span class="leg-i"><span class="leg-sw" style="background:#e2e8f0"></span>Cíl RPM</span>
         </div>
       </div>
       <canvas id="cv-chart-drive" class="canvas-box chart-cv"></canvas>
@@ -353,11 +356,14 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- 6. Live Tuning -->
+    <!-- 6. Live Tuning & PID Regulátor -->
     <div class="card c-4">
       <div class="card-hdr">
-        <h2>Live Tuning</h2>
-        <span class="hint">Bez rekompilace</span>
+        <h2>Live Tuning &amp; PID Regulátor</h2>
+        <div class="row-inline">
+          <button id="btn-pid-mode" class="btn-sm btn-ok" onclick="togglePid()">PID ZAP</button>
+          <button class="btn-sm btn-sec" onclick="resetPidDefaults()">Reset PID</button>
+        </div>
       </div>
       <div class="slider-row">
         <div class="slider-top"><span class="k">Omezovač výkonu (Speed Limit)</span><span class="v" id="lbl-lim">100 %</span></div>
@@ -370,6 +376,28 @@ inline constexpr const char* kDashboardHtml = R"HTML(<!DOCTYPE html>
       <div class="slider-row">
         <div class="slider-top"><span class="k">Deadband motorů (PWM)</span><span class="v" id="lbl-db">15</span></div>
         <input id="sl-db" type="range" min="0" max="35" step="1" value="15">
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:6px;display:flex;flex-direction:column;gap:6px">
+        <div class="slider-row">
+          <div class="slider-top"><span class="k">PID Kp (proporcionální)</span><span class="v" id="lbl-kp">2.20</span></div>
+          <input id="sl-kp" type="range" min="0" max="6" step="0.1" value="2.2">
+        </div>
+        <div class="slider-row">
+          <div class="slider-top"><span class="k">PID Ki (integrační)</span><span class="v" id="lbl-ki">5.50</span></div>
+          <input id="sl-ki" type="range" min="0" max="10" step="0.1" value="5.5">
+        </div>
+        <div class="slider-row">
+          <div class="slider-top"><span class="k">PID Kd (derivační tlumení)</span><span class="v" id="lbl-kd">0.05</span></div>
+          <input id="sl-kd" type="range" min="0" max="0.5" step="0.01" value="0.05">
+        </div>
+        <div class="slider-row">
+          <div class="slider-top"><span class="k">PID Ksync (srovnání pásů)</span><span class="v" id="lbl-ksync">1.20</span></div>
+          <input id="sl-ksync" type="range" min="0" max="4" step="0.1" value="1.2">
+        </div>
+        <div class="slider-row">
+          <div class="slider-top"><span class="k">Max RPM (při 100 % PWM)</span><span class="v" id="lbl-maxrpm">95</span></div>
+          <input id="sl-maxrpm" type="range" min="40" max="140" step="5" value="95">
+        </div>
       </div>
     </div>
 
@@ -535,11 +563,18 @@ function toggleWebMode() {
   post('/api/web_mode?enabled=' + next);
 }
 
-// --- Live Tuning sliders ---
+// --- Live Tuning & PID sliders ---
 const slLim = document.getElementById('sl-lim');
 const slAcc = document.getElementById('sl-acc');
 const slDb  = document.getElementById('sl-db');
+const slKp  = document.getElementById('sl-kp');
+const slKi  = document.getElementById('sl-ki');
+const slKd  = document.getElementById('sl-kd');
+const slKsync = document.getElementById('sl-ksync');
+const slMaxRpm = document.getElementById('sl-maxrpm');
+let pidEnabled = true;
 let tuningTimer = null;
+let pidTimer = null;
 function sendTuning() {
   document.getElementById('lbl-lim').textContent = slLim.value + ' %';
   document.getElementById('lbl-acc').textContent = slAcc.value;
@@ -553,6 +588,28 @@ function sendTuning() {
   el.addEventListener('input', sendTuning);
   el.addEventListener('change', sendTuning);
 });
+function sendPid() {
+  document.getElementById('lbl-kp').textContent = parseFloat(slKp.value).toFixed(2);
+  document.getElementById('lbl-ki').textContent = parseFloat(slKi.value).toFixed(2);
+  document.getElementById('lbl-kd').textContent = parseFloat(slKd.value).toFixed(2);
+  document.getElementById('lbl-ksync').textContent = parseFloat(slKsync.value).toFixed(2);
+  document.getElementById('lbl-maxrpm').textContent = slMaxRpm.value;
+  clearTimeout(pidTimer);
+  pidTimer = setTimeout(() => {
+    post('/api/pid?kp=' + slKp.value + '&ki=' + slKi.value + '&kd=' + slKd.value +
+         '&ksync=' + slKsync.value + '&max_rpm=' + slMaxRpm.value);
+  }, 60);
+}
+[slKp, slKi, slKd, slKsync, slMaxRpm].forEach(el => {
+  el.addEventListener('input', sendPid);
+  el.addEventListener('change', sendPid);
+});
+function togglePid() {
+  post('/api/pid?enabled=' + (pidEnabled ? 0 : 1));
+}
+function resetPidDefaults() {
+  post('/api/pid?enabled=1&kp=2.20&ki=5.50&kd=0.05&ksync=1.20&max_rpm=95');
+}
 
 // --- Jog buttons (Dead-Man) ---
 document.querySelectorAll('.btn-jog').forEach(btn => {
@@ -804,9 +861,10 @@ function drawDriveChart() {
   ctx.fillText('-100', padL - 4, padT + ph);
 
   if (hist.length < 2) return;
-  const maxRpm = Math.max(100, ...hist.map(p => Math.max(Math.abs(p.rl), Math.abs(p.rr))));
-  const plot = (getter, scale, color) => {
-    ctx.strokeStyle = color; ctx.lineWidth = 1.6;
+  const maxRpm = Math.max(100, ...hist.map(p => Math.max(Math.abs(p.rl), Math.abs(p.rr), Math.abs(p.tl), Math.abs(p.tr))));
+  const plot = (getter, scale, color, dashed) => {
+    ctx.strokeStyle = color; ctx.lineWidth = dashed ? 1.1 : 1.6;
+    if (dashed) ctx.setLineDash([4, 3]); else ctx.setLineDash([]);
     ctx.beginPath();
     for (let i = 0; i < hist.length; i++) {
       const x = padL + (i / (HISTORY_MAX - 1)) * pw;
@@ -815,11 +873,13 @@ function drawDriveChart() {
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
     ctx.stroke();
+    ctx.setLineDash([]);
   };
-  plot(p => p.pl, 255, '#22c55e');
-  plot(p => p.pr, 255, '#38bdf8');
-  plot(p => p.rl, maxRpm, '#f59e0b');
-  plot(p => p.rr, maxRpm, '#a78bfa');
+  plot(p => (p.tl + p.tr) * 0.5, maxRpm, 'rgba(226,232,240,0.55)', true);
+  plot(p => p.pl, 255, '#22c55e', false);
+  plot(p => p.pr, 255, '#38bdf8', false);
+  plot(p => p.rl, maxRpm, '#f59e0b', false);
+  plot(p => p.rr, maxRpm, '#a78bfa', false);
 }
 
 function drawBattChart() {
@@ -860,7 +920,7 @@ function drawBattChart() {
 
 function exportCsv() {
   if (!csvRows.length) return;
-  const header = 'timestamp_s,mode,estop,left_pwm,right_pwm,enc_left,enc_right,left_rpm,right_rpm,dist_left_m,dist_right_m,battery_v,cpu_temp_c,gpu_temp_c\n';
+  const header = 'timestamp_s,mode,estop,pid_on,left_pwm,right_pwm,target_rpm_l,target_rpm_r,left_rpm,right_rpm,enc_left,enc_right,dist_left_m,dist_right_m,battery_v,cpu_temp_c,gpu_temp_c\n';
   const body = csvRows.map(r => r.join(',')).join('\n') + '\n';
   const blob = new Blob([header + body], { type: 'text/csv;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -898,6 +958,21 @@ async function poll() {
       btnE.textContent = 'E-STOP (MEZERNÍK)'; btnE.className = 'btn-estop';
     }
 
+    const bpid = document.getElementById('b-pid');
+    pidEnabled = !!s.pid_enabled;
+    const btnPid = document.getElementById('btn-pid-mode');
+    if (s.pid_enc_fault) {
+      bpid.textContent = 'PID FAULT (' + (s.pid_fault_side || '?') + ')';
+      bpid.className = 'badge b-warn';
+      btnPid.textContent = 'PID FAULT'; btnPid.className = 'btn-sm btn-warn';
+    } else if (pidEnabled) {
+      bpid.textContent = 'PID ON'; bpid.className = 'badge b-ok';
+      btnPid.textContent = 'PID ZAP'; btnPid.className = 'btn-sm btn-ok';
+    } else {
+      bpid.textContent = 'OPEN-LOOP'; bpid.className = 'badge';
+      btnPid.textContent = 'OPEN-LOOP'; btnPid.className = 'btn-sm btn-sec';
+    }
+
     const bcr = document.getElementById('b-cruise');
     bcr.textContent = s.cruise_active ? ('TEMPOMAT ' + s.cruise_speed.toFixed(0)) : 'TEMPOMAT OFF';
     bcr.className = 'badge ' + (s.cruise_active ? 'b-cruise' : '');
@@ -922,6 +997,7 @@ async function poll() {
     setBar('bar-l', 'lbl-l', s.left_pwm);
     setBar('bar-r', 'lbl-r', s.right_pwm);
     const drpm = s.left_rpm - s.right_rpm;
+    document.getElementById('v-trpm').textContent = s.target_rpm_l.toFixed(1) + ' / ' + s.target_rpm_r.toFixed(1) + ' RPM';
     document.getElementById('v-rpm').textContent = s.left_rpm.toFixed(1) + ' / ' + s.right_rpm.toFixed(1) + ' (' + (drpm >= 0 ? '+' : '') + drpm.toFixed(1) + ')';
     document.getElementById('v-cms').textContent = s.left_speed_cms.toFixed(1) + ' / ' + s.right_speed_cms.toFixed(1) + ' cm/s';
     document.getElementById('v-dist').textContent = s.dist_left_m.toFixed(2) + ' / ' + s.dist_right_m.toFixed(2) + ' m';
@@ -951,10 +1027,15 @@ async function poll() {
     bw.textContent = webModeEnabled ? 'ZAPNUTO' : 'VYPNUTO';
     bw.className = 'btn-web' + (webModeEnabled ? ' on' : '');
 
-    // Live tuning sync (jen kdyz uzivatel prave netaha slider)
+    // Live tuning & PID sync (jen kdyz uzivatel prave netaha slider)
     if (document.activeElement !== slLim) { slLim.value = s.speed_limit_pct; document.getElementById('lbl-lim').textContent = s.speed_limit_pct + ' %'; }
     if (document.activeElement !== slAcc) { slAcc.value = Math.round(s.motor_accel); document.getElementById('lbl-acc').textContent = Math.round(s.motor_accel); }
     if (document.activeElement !== slDb)  { slDb.value = s.motor_deadband; document.getElementById('lbl-db').textContent = s.motor_deadband; }
+    if (document.activeElement !== slKp)  { slKp.value = s.pid_kp.toFixed(2); document.getElementById('lbl-kp').textContent = s.pid_kp.toFixed(2); }
+    if (document.activeElement !== slKi)  { slKi.value = s.pid_ki.toFixed(2); document.getElementById('lbl-ki').textContent = s.pid_ki.toFixed(2); }
+    if (document.activeElement !== slKd)  { slKd.value = s.pid_kd.toFixed(2); document.getElementById('lbl-kd').textContent = s.pid_kd.toFixed(2); }
+    if (document.activeElement !== slKsync) { slKsync.value = s.pid_ksync.toFixed(2); document.getElementById('lbl-ksync').textContent = s.pid_ksync.toFixed(2); }
+    if (document.activeElement !== slMaxRpm) { slMaxRpm.value = Math.round(s.pid_max_rpm); document.getElementById('lbl-maxrpm').textContent = Math.round(s.pid_max_rpm); }
 
     // Vstupy DualSense / Superstrike
     document.getElementById('v-ls').textContent = 'L: ' + s.lx.toFixed(2) + ', ' + s.ly.toFixed(2);
@@ -973,12 +1054,12 @@ async function poll() {
     document.getElementById('v-ssdir').textContent = s.ss_dir >= 0 ? 'VPŘED (+1)' : 'VZAD (-1)';
 
     // Historie & CSV
-    hist.push({ pl: s.left_pwm, pr: s.right_pwm, rl: s.left_rpm, rr: s.right_rpm, bok: s.battery_ok, bv: s.battery_voltage });
+    hist.push({ pl: s.left_pwm, pr: s.right_pwm, rl: s.left_rpm, rr: s.right_rpm, tl: s.target_rpm_l, tr: s.target_rpm_r, bok: s.battery_ok, bv: s.battery_voltage });
     if (hist.length > HISTORY_MAX) hist.shift();
     csvRows.push([
-      s.uptime_s.toFixed(2), s.mode, s.controls_enabled ? 0 : 1,
-      s.left_pwm, s.right_pwm, s.enc_left, s.enc_right,
-      s.left_rpm.toFixed(2), s.right_rpm.toFixed(2),
+      s.uptime_s.toFixed(2), s.mode, s.controls_enabled ? 0 : 1, s.pid_enabled ? 1 : 0,
+      s.left_pwm, s.right_pwm, s.target_rpm_l.toFixed(2), s.target_rpm_r.toFixed(2),
+      s.left_rpm.toFixed(2), s.right_rpm.toFixed(2), s.enc_left, s.enc_right,
       s.dist_left_m.toFixed(3), s.dist_right_m.toFixed(3),
       s.battery_ok ? s.battery_voltage.toFixed(2) : '',
       s.cpu_temp_ok ? s.cpu_temp_c.toFixed(1) : '',

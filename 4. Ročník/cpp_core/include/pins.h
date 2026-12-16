@@ -51,6 +51,7 @@ inline constexpr float LIPO_3S_CRIT_V = 9.90f;   // 3.30 V / článek (okamžit�
 // Při čtení obou hran kanálu A = 32 tiků/ot. motoru × 100:1 = 3200 tiků na 1 otáčku výstupní hřídele.
 inline constexpr float ENCODER_COUNTS_PER_OUT_REV = 3200.0f;
 inline constexpr float TRACK_WHEEL_DIAMETER_M = 0.064f;  // Průměr hnacího kola pásu v metrech (upravit dle měření)
+inline constexpr float MOTOR_MAX_RPM_DEFAULT = 95.0f;    // Jmenovité max. otáčky výstupní hřídele pod zátěží (12V 100:1)
 
 // HW + SW E-STOP (Active LOW na PCA9685 OE: 0 = povoleno, 1 = zastaveno)
 inline constexpr const char* ESTOP_OE_LINE = "PAC.06";  // J2 Pin 5 / Jetson Pin 7

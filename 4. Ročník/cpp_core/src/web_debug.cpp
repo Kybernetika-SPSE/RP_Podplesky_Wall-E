@@ -310,6 +310,16 @@ std::string WebDebugServer::buildJson() const {
        << "\"speed_limit_pct\":" << s.speed_limit_pct << ","
        << "\"motor_accel\":" << s.motor_accel << ","
        << "\"motor_deadband\":" << s.motor_deadband << ","
+       << "\"pid_enabled\":" << (s.pid_enabled ? "true" : "false") << ","
+       << "\"pid_enc_fault\":" << (s.pid_enc_fault ? "true" : "false") << ","
+       << "\"pid_fault_side\":\"" << jsonEscape(s.pid_fault_side) << "\","
+       << "\"target_rpm_l\":" << s.target_rpm_l << ","
+       << "\"target_rpm_r\":" << s.target_rpm_r << ","
+       << "\"pid_kp\":" << s.pid_kp << ","
+       << "\"pid_ki\":" << s.pid_ki << ","
+       << "\"pid_kd\":" << s.pid_kd << ","
+       << "\"pid_ksync\":" << s.pid_ksync << ","
+       << "\"pid_max_rpm\":" << s.pid_max_rpm << ","
        << "\"web_control_enabled\":" << (s.web_control_enabled ? "true" : "false") << ","
        << "\"jog_active\":" << (s.jog_active ? "true" : "false") << ","
        << "\"lx\":" << s.lx << ","
@@ -464,6 +474,16 @@ void WebDebugServer::handleClient(int client_fd) {
         parseFloatParam(params, "accel", acc);
         parseIntParam(params, "deadband", db);
         if (callbacks.on_tuning) callbacks.on_tuning(lim, acc, db);
+    } else if (method == "POST" && path == "/api/pid") {
+        int en = -1;
+        float kp = -1.0f, ki = -1.0f, kd = -1.0f, ksync = -1.0f, max_rpm = -1.0f;
+        parseIntParam(params, "enabled", en);
+        parseFloatParam(params, "kp", kp);
+        parseFloatParam(params, "ki", ki);
+        parseFloatParam(params, "kd", kd);
+        parseFloatParam(params, "ksync", ksync);
+        parseFloatParam(params, "max_rpm", max_rpm);
+        if (callbacks.on_pid) callbacks.on_pid(en, kp, ki, kd, ksync, max_rpm);
     } else if (method == "POST" && path == "/api/web_mode") {
         int en = 0;
         parseIntParam(params, "enabled", en);

@@ -32,6 +32,7 @@
 #include "ina219.h"
 #include "motor.h"
 #include "pca9685.h"
+#include "pid_controller.h"
 #include "pins.h"
 #include "sys_metrics.h"
 #include "web_debug.h"
@@ -126,10 +127,17 @@ std::atomic<std::int64_t> input_thread_heartbeat_ms{0};
 std::atomic<std::int64_t> ds_bt_last_rx_ms{0};
 std::atomic<bool> ds_bt_stream_active{false};
 
-// Live tuning & Web Control / Jog stav (sdíleno s WebDebugServer)
+// Live tuning, PID & Web Control / Jog stav (sdíleno s WebDebugServer)
 std::atomic<int> live_speed_limit_pct{100};
 std::atomic<float> live_motor_accel{MOTOR_ACCELERATION};
 std::atomic<int> live_motor_deadband{MOTOR_DEADBAND};
+std::atomic<bool> live_pid_enabled{true};
+std::atomic<float> live_pid_kp{2.20f};
+std::atomic<float> live_pid_ki{5.50f};
+std::atomic<float> live_pid_kd{0.05f};
+std::atomic<float> live_pid_ksync{1.20f};
+std::atomic<float> live_pid_max_rpm{walle_pins::MOTOR_MAX_RPM_DEFAULT};
+std::atomic<bool> pid_reset_requested{false};
 std::atomic<bool> web_control_enabled{false};
 std::atomic<float> web_cmd_l{0.0f};
 std::atomic<float> web_cmd_r{0.0f};
@@ -1079,6 +1087,28 @@ int main(int argc, char** argv) {
             web_debug_ptr->pushLog("INFO", oss.str());
         }
     };
+    web_cbs.on_pid = [&](int enabled, float kp, float ki, float kd, float ksync, float max_rpm) {
+        if (enabled == 0 || enabled == 1) {
+            live_pid_enabled.store(enabled == 1);
+            pid_reset_requested.store(true);
+        }
+        if (kp >= 0.0f && kp <= 20.0f) live_pid_kp.store(kp);
+        if (ki >= 0.0f && ki <= 30.0f) live_pid_ki.store(ki);
+        if (kd >= 0.0f && kd <= 5.0f) live_pid_kd.store(kd);
+        if (ksync >= 0.0f && ksync <= 10.0f) live_pid_ksync.store(ksync);
+        if (max_rpm >= 20.0f && max_rpm <= 250.0f) live_pid_max_rpm.store(max_rpm);
+        if (web_debug_ptr) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(2)
+                << "PID " << (live_pid_enabled.load() ? "ZAP" : "VYP (Open-Loop)")
+                << ": Kp=" << live_pid_kp.load()
+                << " Ki=" << live_pid_ki.load()
+                << " Kd=" << live_pid_kd.load()
+                << " Ksync=" << live_pid_ksync.load()
+                << " maxRPM=" << static_cast<int>(live_pid_max_rpm.load());
+            web_debug_ptr->pushLog("INFO", oss.str());
+        }
+    };
     web_cbs.on_web_mode = [&](bool enabled) {
         web_control_enabled.store(enabled);
         web_cmd_l.store(0.0f);
@@ -1146,6 +1176,12 @@ int main(int argc, char** argv) {
     long long prev_enc_r = 0;
     float left_rpm = 0.0f;
     float right_rpm = 0.0f;
+    float sim_rpm_l = 0.0f;
+    float sim_rpm_r = 0.0f;
+    float sim_tick_acc_l = 0.0f;
+    float sim_tick_acc_r = 0.0f;
+    DualTrackPidController track_pid;
+    bool was_pid_fault = false;
     float loop_hz = 50.0f;
     int loop_iter_count = 0;
 
@@ -1423,21 +1459,83 @@ int main(int argc, char** argv) {
 
         // Live omezovač výkonu (Speed Limit 20..100 %)
         const float limit_scale = static_cast<float>(live_speed_limit_pct.load()) / 100.0f;
-        final_left = static_cast<int>(std::lround(final_left * limit_scale));
-        final_right = static_cast<int>(std::lround(final_right * limit_scale));
+        const int cmd_left = static_cast<int>(std::lround(final_left * limit_scale));
+        const int cmd_right = static_cast<int>(std::lround(final_right * limit_scale));
 
-        left_motor.setSpeed(final_left);
-        right_motor.setSpeed(final_right);
+        // 50 Hz měření rychlosti z enkodérů před krokem PID (vysoké rozlišení při 3200 ticích/ot.)
+        const float enc_dt = std::chrono::duration<float>(now - last_enc_sample).count();
+        if (enc_dt >= 0.015f) {
+            const long long cur_l = left_encoder.getCount();
+            const long long cur_r = right_encoder.getCount();
+            const float raw_rpm_l =
+                (static_cast<float>(cur_l - prev_enc_l) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) *
+                (60.0f / enc_dt);
+            const float raw_rpm_r =
+                (static_cast<float>(cur_r - prev_enc_r) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) *
+                (60.0f / enc_dt);
+            left_rpm += (raw_rpm_l - left_rpm) * 0.35f;
+            right_rpm += (raw_rpm_r - right_rpm) * 0.35f;
+            if (cur_l == prev_enc_l && std::abs(left_rpm) < 0.25f) left_rpm = 0.0f;
+            if (cur_r == prev_enc_r && std::abs(right_rpm) < 0.25f) right_rpm = 0.0f;
+            prev_enc_l = cur_l;
+            prev_enc_r = cur_r;
+            last_enc_sample = now;
+        }
 
-        // V --dry-run simulujeme realistické tiky enkodérů (100 RPM @ PWM 255) pro test grafů a odometrie
+        if (pid_reset_requested.exchange(false) || !controls_enabled || watchdog_tripped) {
+            track_pid.reset();
+        }
+
+        PidParams pid_params;
+        pid_params.kp = live_pid_kp.load();
+        pid_params.ki = live_pid_ki.load();
+        pid_params.kd = live_pid_kd.load();
+        pid_params.ksync = live_pid_ksync.load();
+        pid_params.max_rpm = live_pid_max_rpm.load();
+
+        // Stolní Jog test obchází PID, aby šlo přímo ověřit surové PWM motoru i bez enkodéru
+        const bool pid_user_enabled = live_pid_enabled.load();
+        const bool pid_active_now = controls_enabled && !watchdog_tripped && !jog_active && pid_user_enabled;
+        const DualTrackPidOutput pid_out = track_pid.compute(
+            cmd_left, cmd_right, left_rpm, right_rpm, dt, pid_params, pid_active_now);
+
+        if (pid_out.encoder_fault && !was_pid_fault) {
+            std::cerr << "[PID] VAROVÁNÍ: Enkodér (" << pid_out.fault_side
+                      << ") nereaguje — bezpečný Open-Loop fallback!\n";
+            web_debug.pushLog("WARN", "PID: enkodér (" + pid_out.fault_side +
+                                      ") nereaguje — Open-Loop fallback!");
+        } else if (!pid_out.encoder_fault && was_pid_fault) {
+            web_debug.pushLog("INFO", "PID: signál enkodéru obnoven");
+        }
+        was_pid_fault = pid_out.encoder_fault;
+
+        left_motor.setSpeed(pid_out.left_pwm);
+        right_motor.setSpeed(pid_out.right_pwm);
+
+        // V --dry-run realistický asymetrický model pásů (L: 102 RPM / 10 PWM tření, R: 86 RPM / 18 PWM tření),
+        // aby bylo v grafu okamžitě vidět, jak PID srovná oba pásy na totožné otáčky.
         if (dry_run) {
-            constexpr float SIM_MAX_TICKS_PER_S = (100.0f / 60.0f) * walle_pins::ENCODER_COUNTS_PER_OUT_REV;
-            const auto dl = static_cast<long long>(
-                std::llround((left_motor.getSpeed() / static_cast<float>(PWM_MAX)) * SIM_MAX_TICKS_PER_S * dt));
-            const auto dr = static_cast<long long>(
-                std::llround((right_motor.getSpeed() / static_cast<float>(PWM_MAX)) * SIM_MAX_TICKS_PER_S * dt));
-            left_encoder.addSimulatedTicks(dl);
-            right_encoder.addSimulatedTicks(dr);
+            auto step_sim_track = [&](int pwm, float max_rpm_hw, float friction_pwm, float tau_s,
+                                      float& sim_rpm, float& tick_acc, Encoder& enc) {
+                const float apwm = static_cast<float>(std::abs(pwm));
+                float steady = 0.0f;
+                if (apwm > friction_pwm) {
+                    const float sign = (pwm >= 0) ? 1.0f : -1.0f;
+                    steady = sign * ((apwm - friction_pwm) / (static_cast<float>(PWM_MAX) - friction_pwm)) * max_rpm_hw;
+                }
+                const float alpha = std::clamp(dt / tau_s, 0.0f, 1.0f);
+                sim_rpm += (steady - sim_rpm) * alpha;
+                if (std::abs(steady) < 0.01f && std::abs(sim_rpm) < 0.1f) sim_rpm = 0.0f;
+
+                tick_acc += (sim_rpm / 60.0f) * walle_pins::ENCODER_COUNTS_PER_OUT_REV * dt;
+                const auto whole = static_cast<long long>(std::trunc(tick_acc));
+                if (whole != 0) {
+                    tick_acc -= static_cast<float>(whole);
+                    enc.addSimulatedTicks(whole);
+                }
+            };
+            step_sim_track(left_motor.getSpeed(), 102.0f, 10.0f, 0.14f, sim_rpm_l, sim_tick_acc_l, left_encoder);
+            step_sim_track(right_motor.getSpeed(), 86.0f, 18.0f, 0.16f, sim_rpm_r, sim_tick_acc_r, right_encoder);
         }
 
         // Update DualSense LEDs, adaptive triggers & rumble
@@ -1509,27 +1607,10 @@ int main(int argc, char** argv) {
             prev_enc_r = 0;
             left_rpm = 0.0f;
             right_rpm = 0.0f;
+            sim_tick_acc_l = 0.0f;
+            sim_tick_acc_r = 0.0f;
+            track_pid.reset();
             web_debug.pushLog("INFO", "Enkodéry a odometrie vynulovány");
-        }
-
-        // Výpočet otáček (RPM) z enkodérů každých 100 ms (10 Hz)
-        const float enc_dt = std::chrono::duration<float>(now - last_enc_sample).count();
-        if (enc_dt >= 0.1f) {
-            const long long cur_l = left_encoder.getCount();
-            const long long cur_r = right_encoder.getCount();
-            const float raw_rpm_l =
-                (static_cast<float>(cur_l - prev_enc_l) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) *
-                (60.0f / enc_dt);
-            const float raw_rpm_r =
-                (static_cast<float>(cur_r - prev_enc_r) / walle_pins::ENCODER_COUNTS_PER_OUT_REV) *
-                (60.0f / enc_dt);
-            left_rpm += (raw_rpm_l - left_rpm) * 0.45f;
-            right_rpm += (raw_rpm_r - right_rpm) * 0.45f;
-            if (cur_l == prev_enc_l && std::abs(left_rpm) < 0.2f) left_rpm = 0.0f;
-            if (cur_r == prev_enc_r && std::abs(right_rpm) < 0.2f) right_rpm = 0.0f;
-            prev_enc_l = cur_l;
-            prev_enc_r = cur_r;
-            last_enc_sample = now;
         }
 
         // Periodické čtení systémových metrik Jetsonu / Linuxu (1 Hz)
@@ -1625,6 +1706,16 @@ int main(int argc, char** argv) {
         telem.speed_limit_pct = live_speed_limit_pct.load();
         telem.motor_accel = active_accel;
         telem.motor_deadband = live_motor_deadband.load();
+        telem.pid_enabled = pid_user_enabled;
+        telem.pid_enc_fault = pid_out.encoder_fault;
+        telem.pid_fault_side = pid_out.fault_side;
+        telem.target_rpm_l = pid_out.target_rpm_l;
+        telem.target_rpm_r = pid_out.target_rpm_r;
+        telem.pid_kp = pid_params.kp;
+        telem.pid_ki = pid_params.ki;
+        telem.pid_kd = pid_params.kd;
+        telem.pid_ksync = pid_params.ksync;
+        telem.pid_max_rpm = pid_params.max_rpm;
         telem.web_control_enabled = web_mode;
         telem.jog_active = jog_active;
         telem.lx = lx;
